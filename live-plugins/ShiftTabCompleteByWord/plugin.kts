@@ -61,7 +61,7 @@ object FimSettings {
     const val DEFAULT_BASE_URL = "https://lmg-rotom.jedi.lazor.de/v1"
     const val DEFAULT_MODEL = "Ditto Tabbyapi/default-model"
     const val DEFAULT_TEMPLATE = "<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>"
-    const val DEFAULT_STOP = "<|file_separator|>\n<|endoftext|>\n\\n\\n"
+    const val DEFAULT_STOP = "<|file_sep|>\n<|file_separator|>\n<|endoftext|>\n<|fim_prefix|>\n\\n\\n"
     const val DEFAULT_TEMPERATURE = 0.1
     const val DEFAULT_TOP_P = 0.95
 
