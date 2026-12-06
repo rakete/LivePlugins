@@ -46,7 +46,9 @@ data class FimConfig(
     val prefixLines: Int,
     val suffixLines: Int,
     val maxTokens: Int,
-    val maxSuggestionLines: Int,
+    val maxSuggestionLinesInEmptyBlock: Int,
+    val maxSuggestionLinesOnEmptyLine: Int,
+    val maxSuggestionLinesOnNonEmptyLine: Int,
     val temperature: Double,
     val topP: Double,
     val stopSequences: List<String>,
@@ -59,9 +61,9 @@ object FimSettings {
     private val props get() = PropertiesComponent.getInstance()
 
     const val DEFAULT_BASE_URL = "https://lmg-rotom.jedi.lazor.de/v1"
-    const val DEFAULT_MODEL = "Ditto Tabbyapi/default-model"
+    const val DEFAULT_MODEL = "ditto-tabbyapi/default-model"
     const val DEFAULT_TEMPLATE = "<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>"
-    const val DEFAULT_STOP = "<|file_sep|>\n<|file_separator|>\n<|endoftext|>\n<|fim_prefix|>\n\\n\\n"
+    const val DEFAULT_STOP = "<|file_sep|>\n<|fim_pad|>\n<|file_separator|>\n<|endoftext|>\n<|fim_prefix|>\n\\n\\n"
     const val DEFAULT_TEMPERATURE = 0.1
     const val DEFAULT_TOP_P = 0.95
 
@@ -83,20 +85,28 @@ object FimSettings {
         set(v) = setStr("promptTemplate", v, DEFAULT_TEMPLATE)
 
     var prefixLines: Int
-        get() = int("prefixLines", 60)
-        set(v) = setInt("prefixLines", v, 60)
+        get() = int("prefixLines", 50)
+        set(v) = setInt("prefixLines", v, 50)
 
     var suffixLines: Int
-        get() = int("suffixLines", 30)
-        set(v) = setInt("suffixLines", v, 30)
+        get() = int("suffixLines", 50)
+        set(v) = setInt("suffixLines", v, 50)
 
     var maxTokens: Int
-        get() = int("maxTokens", 128)
-        set(v) = setInt("maxTokens", v, 128)
+        get() = int("maxTokens", 64)
+        set(v) = setInt("maxTokens", v, 64)
 
-    var maxSuggestionLines: Int
-        get() = int("maxSuggestionLines", 20)
-        set(v) = setInt("maxSuggestionLines", v, 20)
+    var maxSuggestionLinesInEmptyBlock: Int
+        get() = int("maxSuggestionLinesInEmptyBlock", 10)
+        set(v) = setInt("maxSuggestionLinesInEmptyBlock", v, 10)
+
+    var maxSuggestionLinesOnEmptyLine: Int
+        get() = int("maxSuggestionLinesOnEmptyLine", 3)
+        set(v) = setInt("maxSuggestionLinesOnEmptyLine", v, 3)
+
+    var maxSuggestionLinesOnNonEmptyLine: Int
+        get() = int("maxSuggestionLinesOnNonEmptyLine", 1)
+        set(v) = setInt("maxSuggestionLinesOnNonEmptyLine", v, 1)
 
     var temperature: Double
         get() = str("temperature", DEFAULT_TEMPERATURE.toString()).toDoubleOrNull() ?: DEFAULT_TEMPERATURE
@@ -127,6 +137,14 @@ object FimSettings {
         get() = int("debounceMs", 400)
         set(v) = setInt("debounceMs", v, 400)
 
+    const val COMPLETE_BY_WORD = "Word"
+    const val COMPLETE_BY_LINE = "Line"
+    val completionModes = listOf(COMPLETE_BY_WORD, COMPLETE_BY_LINE)
+
+    var completionMode: String
+        get() = str("completionMode", COMPLETE_BY_WORD).takeIf { it in completionModes } ?: COMPLETE_BY_WORD
+        set(v) = setStr("completionMode", v.takeIf { it in completionModes } ?: COMPLETE_BY_WORD, COMPLETE_BY_WORD)
+
     // Token: stored securely, cached in memory (the settings UI polls getters frequently)
     private val tokenAttributes = CredentialAttributes(generateServiceName("CustomFimCompletion", "apiToken"))
     @Volatile private var cachedToken: String? = null
@@ -151,7 +169,9 @@ object FimSettings {
         prefixLines = prefixLines,
         suffixLines = suffixLines,
         maxTokens = maxTokens,
-        maxSuggestionLines = maxSuggestionLines,
+        maxSuggestionLinesInEmptyBlock = maxSuggestionLinesInEmptyBlock,
+        maxSuggestionLinesOnEmptyLine = maxSuggestionLinesOnEmptyLine,
+        maxSuggestionLinesOnNonEmptyLine = maxSuggestionLinesOnNonEmptyLine,
         temperature = temperature,
         topP = topP,
         stopSequences = parseStopSequences(stopSequencesRaw),
@@ -202,9 +222,17 @@ class FimSettingsConfigurable : BoundConfigurable("Custom FIM Completion") {
             row("Max tokens:") {
                 spinner(1..8_192, 8).bindIntValue(FimSettings::maxTokens)
             }
-            row("Max suggestion lines:") {
-                spinner(1..500, 1).bindIntValue(FimSettings::maxSuggestionLines)
-                    .comment("Longer completions are truncated")
+            row("Max suggestion lines in empty block:") {
+                spinner(1..500, 1).bindIntValue(FimSettings::maxSuggestionLinesInEmptyBlock)
+                    .comment("Used when the current line is empty and the lines above and below are empty")
+            }
+            row("Max suggestion lines on empty line:") {
+                spinner(1..500, 1).bindIntValue(FimSettings::maxSuggestionLinesOnEmptyLine)
+                    .comment("Used when the current line is empty and the lines above and below are non-empty")
+            }
+            row("Max suggestion lines on non-empty line:") {
+                spinner(1..500, 1).bindIntValue(FimSettings::maxSuggestionLinesOnNonEmptyLine)
+                    .comment("Used when the current line is not empty")
             }
             row("Temperature:") {
                 textField()
@@ -252,8 +280,14 @@ class FimSettingsConfigurable : BoundConfigurable("Custom FIM Completion") {
             row("Debounce delay (ms):") {
                 spinner(0..5_000, 50).bindIntValue(FimSettings::debounceMs)
             }.enabledIf(auto.selected)
+            row("Shift+Tab completes by:") {
+                comboBox(FimSettings.completionModes).bindItem(
+                    { FimSettings.completionMode },
+                    { value -> FimSettings.completionMode = value ?: FimSettings.COMPLETE_BY_WORD }
+                )
+            }
             row {
-                comment("Shift+Tab requests a suggestion / accepts the next word. Tab accepts the whole suggestion.")
+                comment("Shift+Tab requests a suggestion / accepts the next word or line. Tab accepts the whole suggestion.")
             }
         }
     }
@@ -281,9 +315,10 @@ class CustomFimInlineProvider : InlineCompletionProvider {
 
         val config = withContext(Dispatchers.IO) { FimSettings.snapshot() }
         val (prefix, suffix) = readAction { extractContext(request.document, request.endOffset, config) }
+        val maxSuggestionLines = readAction { maxSuggestionLinesForCaret(request.document, request.endOffset, config) }
 
         val completion = withContext(Dispatchers.IO) { fetchCompletion(config, prefix, suffix) }
-            ?.lines()?.take(config.maxSuggestionLines)?.joinToString("\n")
+            ?.lines()?.take(maxSuggestionLines)?.joinToString("\n")
 
         if (completion.isNullOrEmpty()) return InlineCompletionSuggestion.Empty
 
@@ -303,6 +338,30 @@ class CustomFimInlineProvider : InlineCompletionProvider {
         return text.subSequence(prefixStart, caretOffset).toString() to
                 text.subSequence(caretOffset, suffixEnd).toString()
     }
+
+    private fun maxSuggestionLinesForCaret(document: Document, caretOffset: Int, config: FimConfig): Int {
+        if (document.lineCount == 0) return config.maxSuggestionLinesInEmptyBlock
+
+        val text = document.charsSequence
+        val caretLine = document.getLineNumber(caretOffset)
+        val currentLine = lineText(document, text, caretLine)
+
+        if (currentLine.isNotBlank()) {
+            return config.maxSuggestionLinesOnNonEmptyLine
+        }
+
+        val lineAbove = if (caretLine > 0) lineText(document, text, caretLine - 1) else ""
+        val lineBelow = if (caretLine < document.lineCount - 1) lineText(document, text, caretLine + 1) else ""
+
+        return if (lineAbove.isNotBlank() && lineBelow.isNotBlank()) {
+            config.maxSuggestionLinesOnEmptyLine
+        } else {
+            config.maxSuggestionLinesInEmptyBlock
+        }
+    }
+
+    private fun lineText(document: Document, text: CharSequence, line: Int): String =
+        text.subSequence(document.getLineStartOffset(line), document.getLineEndOffset(line)).toString()
 
     private fun buildPrompt(template: String, prefix: String, suffix: String): String =
         // Single pass, so placeholder-like text inside the code itself isn't replaced
@@ -365,7 +424,7 @@ class CustomFimInlineProvider : InlineCompletionProvider {
 }
 
 // ---------------------------------------------------------------------------
-// Shift+Tab: accept next word if a suggestion is shown, otherwise request one
+// Shift+Tab: accept next word/line if a suggestion is shown, otherwise request one
 // ---------------------------------------------------------------------------
 class ShiftTabCompleteByWord : AnAction(), DumbAware {
     private val actionManager = ActionManager.getInstance()
@@ -381,11 +440,15 @@ class ShiftTabCompleteByWord : AnAction(), DumbAware {
     override fun actionPerformed(event: AnActionEvent) {
         val editor = event.getData(CommonDataKeys.EDITOR) ?: return
         val caret = editor.caretModel.primaryCaret
-        val startColumn = caret.visualPosition.column
+        val startOffset = caret.offset
+        val completionAction = when (FimSettings.completionMode) {
+            FimSettings.COMPLETE_BY_LINE -> "InsertInlineCompletionLineAction"
+            else -> "InsertInlineCompletionWordAction"
+        }
 
-        performAction(event, "InsertInlineCompletionWordAction")
+        performAction(event, completionAction)
 
-        if (caret.visualPosition.column == startColumn) {
+        if (caret.offset == startOffset) {
             performAction(event, "CallInlineCompletionAction")
         }
     }
