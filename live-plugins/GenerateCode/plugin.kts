@@ -1,4 +1,6 @@
 ﻿import com.intellij.openapi.actionSystem.*
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Inlay
 import com.intellij.openapi.editor.RangeMarker
@@ -44,10 +46,6 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         val startOffset = if (hasSelection) selection.selectionStart else 0
         val endOffset = if (hasSelection) selection.selectionEnd else document.textLength
 
-        // Anchor the prompt above the first line of the selection (or the caret line)
-        val anchorLine = document.getLineNumber(if (hasSelection) startOffset else editor.caretModel.offset)
-        val anchorOffset = document.getLineStartOffset(anchorLine)
-
         val textField = JBTextField().apply {
             emptyText.text = "Prompt to change selected code. Use ↓↑ for history."
             border = JBUI.Borders.empty()
@@ -76,19 +74,11 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             add(textField, BorderLayout.CENTER)
         }
 
-        // Outer transparent wrapper gives vertical spacing and a fixed width
-        val wrapper = JPanel(BorderLayout()).apply {
-            isOpaque = false
-            border = JBUI.Borders.empty(6, 4)
-            add(card, BorderLayout.CENTER)
-            preferredSize = Dimension(JBUI.scale(620), card.preferredSize.height + JBUI.scale(12))
-        }
-
         fun submit() {
             val request = textField.text.trim()
             closePrompt()
             IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
-            if (request.isNotBlank()) applyPatch(editor, startOffset, endOffset, request)
+            if (request.isNotBlank()) applyPatch(editor, startOffset, endOffset, request, hasSelection)
         }
 
         fun cancel() {
@@ -100,9 +90,19 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = submit()
         }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), textField)
+        val escapeShortcuts = KeymapManager.getInstance().activeKeymap.getShortcuts(IdeActions.ACTION_EDITOR_ESCAPE)
+        val escapeSet = if (escapeShortcuts.isEmpty()) {
+            CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)) // fallback
+        } else {
+            CustomShortcutSet(*escapeShortcuts)
+        }
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = cancel()
-        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)), textField)
+        }.registerCustomShortcutSet(escapeSet, textField)
+
+        // Anchor the prompt above the first line of the selection (or the caret line)
+        val anchorLine = document.getLineNumber(if (hasSelection) startOffset else editor.caretModel.offset)
+        val anchorOffset = document.getLineStartOffset(anchorLine)
 
         val properties = EditorEmbeddedComponentManager.Properties(
             EditorEmbeddedComponentManager.ResizePolicy.none(),
@@ -112,6 +112,25 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             0,             // priority
             anchorOffset
         )
+
+        // Align the inlay with the indentation of the first line of the current
+        // selection, or the current line if there is no selection
+        val anchorLineEnd = document.getLineEndOffset(document.getLineNumber(anchorOffset))
+        val anchorIndent =
+            document.getText(TextRange(anchorOffset, anchorLineEnd)).takeWhile { it == ' ' || it == '\t' }
+        val indentedAnchorOffset = anchorOffset + anchorIndent.length
+
+        // Block inlays are always aligned to the left edge of the text area
+        // (see BlockInlay.getPosition), so align the card visually instead.
+        val indentX = editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(anchorOffset).x
+
+        val wrapper = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = javax.swing.border.EmptyBorder(JBUI.scale(2), indentX, JBUI.scale(2), JBUI.scale(2))
+            add(card, BorderLayout.CENTER)
+            preferredSize = Dimension(JBUI.scale(620), card.preferredSize.height)
+        }
+
         val inlay = EditorEmbeddedComponentManager.getInstance()
             .addComponent(editor, wrapper, properties) ?: return
 
@@ -127,7 +146,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
      * as a comment above the target block, applies it to the buffer and opens
      * an Approve/Reject review like the JetBrains AI GenerateCode feature.
      */
-    private fun applyPatch(editor: EditorEx, startOffset: Int, endOffset: Int, request: String) {
+    private fun applyPatch(editor: EditorEx, startOffset: Int, endOffset: Int, request: String, hadSelection: Boolean) {
         val document = editor.document
         val originalText = document.getText(TextRange(startOffset, endOffset))
 
@@ -162,10 +181,16 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         editor.caretModel.moveToOffset(startOffset)
         editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
 
+        reviewEditor = editor
+        reviewHadSelection = hadSelection
         reviewMarkupModel = editor.markupModel
         reviewMarker = marker
         reviewHighlighter = highlighter
         reviewOriginalText = originalText
+
+        // Clear the active selection so the green patch highlight is visible
+        editor.selectionModel.removeSelection()
+
         showReviewBar(editor, startOffset)
         show("Review the change, then Approve or Reject")
     }
@@ -178,6 +203,8 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
     companion object {
         private var currentInlay: Inlay<*>? = null
+        private var reviewEditor: EditorEx? = null
+        private var reviewHadSelection = false
         private var reviewMarkupModel: MarkupModel? = null
         private var reviewMarker: RangeMarker? = null
         private var reviewHighlighter: RangeHighlighter? = null
@@ -207,7 +234,21 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
                 WriteCommandAction.runWriteCommandAction(project) {
                     marker.document.replaceString(marker.startOffset, marker.endOffset, original)
                 }
+                // Restore the selection that was saved before the patch was applied.
+                // Offsets are derived from the marker so they stay correct even if
+                // offsets shifted while inspecting.
+                reviewEditor?.let { editor ->
+                    if (reviewHadSelection) {
+                        val selStart = marker.startOffset
+                        val selEnd = selStart + original.length
+                        editor.selectionModel.setSelection(selStart, selEnd)
+                        editor.caretModel.moveToOffset(selEnd)
+                        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+                    }
+                }
             }
+            reviewEditor = null
+            reviewHadSelection = false
         }
 
         private fun showReviewBar(editor: EditorEx, anchorOffset: Int) {
