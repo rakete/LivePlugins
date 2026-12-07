@@ -1,11 +1,20 @@
 ﻿import com.intellij.openapi.actionSystem.*
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Inlay
+import com.intellij.openapi.editor.RangeMarker
 import com.intellij.openapi.editor.ScrollType
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.impl.EditorEmbeddedComponentManager
+import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
+import com.intellij.openapi.editor.markup.MarkupModel
+import com.intellij.openapi.editor.markup.RangeHighlighter
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.wm.IdeFocusManager
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBTextField
@@ -15,6 +24,8 @@ import liveplugin.registerAction
 import liveplugin.show
 import java.awt.*
 import java.awt.event.KeyEvent
+import javax.swing.JButton
+import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.KeyStroke
 
@@ -22,10 +33,19 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
     override fun actionPerformed(event: AnActionEvent) {
         val editor = event.getData(CommonDataKeys.EDITOR) as? EditorEx ?: return
         closePrompt()
+        // A pending review is cleared (kept) when a new request is started
+        closeReview(revert = false, project = editor.project)
+
+        val document = editor.document
+        val selection = editor.selectionModel
+
+        // Selection range, or the whole file when nothing is selected
+        val hasSelection = selection.hasSelection()
+        val startOffset = if (hasSelection) selection.selectionStart else 0
+        val endOffset = if (hasSelection) selection.selectionEnd else document.textLength
 
         // Anchor the prompt above the first line of the selection (or the caret line)
-        val document = editor.document
-        val anchorLine = document.getLineNumber(editor.selectionModel.selectionStart)
+        val anchorLine = document.getLineNumber(if (hasSelection) startOffset else editor.caretModel.offset)
         val anchorOffset = document.getLineStartOffset(anchorLine)
 
         val textField = JBTextField().apply {
@@ -68,7 +88,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             val request = textField.text.trim()
             closePrompt()
             IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
-            if (request.isNotBlank()) show("Request: $request")
+            if (request.isNotBlank()) applyPatch(editor, startOffset, endOffset, request)
         }
 
         fun cancel() {
@@ -102,6 +122,54 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         IdeFocusManager.getInstance(editor.project).requestFocus(textField, true)
     }
 
+    /**
+     * Test stand-in for the LLM call: builds a "patch" that inserts the request
+     * as a comment above the target block, applies it to the buffer and opens
+     * an Approve/Reject review like the JetBrains AI GenerateCode feature.
+     */
+    private fun applyPatch(editor: EditorEx, startOffset: Int, endOffset: Int, request: String) {
+        val document = editor.document
+        val originalText = document.getText(TextRange(startOffset, endOffset))
+
+        // Indentation of the block's first line, reused for the comment
+        val line = document.getLineNumber(startOffset)
+        val lineStart = document.getLineStartOffset(line)
+        val indent = document.getText(TextRange(lineStart, startOffset)).takeWhile { it == ' ' || it == '\t' }
+
+        val comment = "$indent// request: $request\n"
+        val patchedText = comment + originalText
+
+        WriteCommandAction.runWriteCommandAction(editor.project) {
+            document.replaceString(startOffset, endOffset, patchedText)
+        }
+
+        // Track the patched range so reject works even if offsets shifted while inspecting
+        val marker = document.createRangeMarker(startOffset, startOffset + patchedText.length, true)
+
+        // Highlight only the inserted (changed) lines, diff-style
+        val attrs = TextAttributes().apply {
+            backgroundColor = JBColor(Color(0xE6FFEC), Color(0x2B4033))
+            errorStripeColor = JBColor(Color(0x4CAF50), Color(0x4CAF50))
+        }
+        val highlighter = editor.markupModel.addRangeHighlighter(
+            startOffset,
+            startOffset + comment.length,
+            HighlighterLayer.SELECTION - 1,
+            attrs,
+            HighlighterTargetArea.EXACT_RANGE
+        )
+
+        editor.caretModel.moveToOffset(startOffset)
+        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+
+        reviewMarkupModel = editor.markupModel
+        reviewMarker = marker
+        reviewHighlighter = highlighter
+        reviewOriginalText = originalText
+        showReviewBar(editor, startOffset)
+        show("Review the change, then Approve or Reject")
+    }
+
     override fun update(e: AnActionEvent) {
         e.presentation.isEnabled = e.getData(CommonDataKeys.EDITOR) != null
     }
@@ -110,10 +178,92 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
     companion object {
         private var currentInlay: Inlay<*>? = null
+        private var reviewMarkupModel: MarkupModel? = null
+        private var reviewMarker: RangeMarker? = null
+        private var reviewHighlighter: RangeHighlighter? = null
+        private var reviewOriginalText: String? = null
+        private var reviewBar: Inlay<*>? = null
 
         fun closePrompt() {
             currentInlay?.let { Disposer.dispose(it) }
             currentInlay = null
+        }
+
+        fun closeReview(revert: Boolean, project: Project?) {
+            reviewBar?.let { Disposer.dispose(it) }
+            reviewBar = null
+            val markupModel = reviewMarkupModel
+            val highlighter = reviewHighlighter
+            if (markupModel != null && highlighter != null) {
+                markupModel.removeHighlighter(highlighter)
+            }
+            reviewMarkupModel = null
+            reviewHighlighter = null
+            val marker = reviewMarker
+            reviewMarker = null
+            val original = reviewOriginalText
+            reviewOriginalText = null
+            if (revert && marker?.isValid == true && original != null) {
+                WriteCommandAction.runWriteCommandAction(project) {
+                    marker.document.replaceString(marker.startOffset, marker.endOffset, original)
+                }
+            }
+        }
+
+        private fun showReviewBar(editor: EditorEx, anchorOffset: Int) {
+            fun approve() {
+                closeReview(revert = false, project = editor.project)
+                IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
+                show("Changes applied")
+            }
+            fun reject() {
+                closeReview(revert = true, project = editor.project)
+                IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
+                show("Changes rejected")
+            }
+
+            val label = JLabel("Accept the change?").apply { font = font.deriveFont(Font.PLAIN) }
+            val approveButton = JButton("Approve")
+            val rejectButton = JButton("Reject")
+            approveButton.addActionListener { approve() }
+            rejectButton.addActionListener { reject() }
+
+            val bar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+                isOpaque = false
+                add(label)
+                add(approveButton)
+                add(rejectButton)
+            }
+
+            val wrapper = JPanel(BorderLayout()).apply {
+                isOpaque = false
+                border = JBUI.Borders.empty(4, 4)
+                add(bar, BorderLayout.CENTER)
+            }
+
+            // Enter approves, Escape rejects, like the prompt card
+            object : DumbAwareAction() {
+                override fun actionPerformed(e: AnActionEvent) = approve()
+            }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), bar)
+            object : DumbAwareAction() {
+                override fun actionPerformed(e: AnActionEvent) = reject()
+            }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)), bar)
+
+            val properties = EditorEmbeddedComponentManager.Properties(
+                EditorEmbeddedComponentManager.ResizePolicy.none(),
+                null,
+                true,
+                true,
+                0,
+                anchorOffset
+            )
+            val inlay = EditorEmbeddedComponentManager.getInstance()
+                .addComponent(editor, wrapper, properties) ?: return
+            reviewBar = inlay as Inlay<*>?
+            Disposer.register(inlay) { if (reviewBar === inlay) reviewBar = null }
+
+            // Focus the bar so Enter/Escape shortcuts reach it without a click first
+            IdeFocusManager.getInstance(editor.project).requestFocus(approveButton, true)
         }
     }
 }
