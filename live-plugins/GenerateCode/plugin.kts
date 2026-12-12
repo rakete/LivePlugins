@@ -96,9 +96,16 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         } else {
             CustomShortcutSet(*escapeShortcuts)
         }
-        object : DumbAwareAction() {
+        val cancelAction = object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = cancel()
-        }.registerCustomShortcutSet(escapeSet, textField)
+        }
+        // Cancel when Escape is pressed while the prompt is focused...
+        cancelAction.registerCustomShortcutSet(escapeSet, textField)
+        // ...or anywhere in the current editor buffer
+        cancelAction.registerCustomShortcutSet(escapeSet, editor.contentComponent)
+        // Remember the editor-scoped shortcut so it can be unregistered when the prompt closes
+        promptEditor = editor
+        promptCancelAction = cancelAction
 
         // Anchor the prompt above the first line of the selection (or the caret line)
         val anchorLine = document.getLineNumber(if (hasSelection) startOffset else editor.caretModel.offset)
@@ -203,6 +210,8 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
     companion object {
         private var currentInlay: Inlay<*>? = null
+        private var promptEditor: EditorEx? = null
+        private var promptCancelAction: DumbAwareAction? = null
         private var reviewEditor: EditorEx? = null
         private var reviewHadSelection = false
         private var reviewMarkupModel: MarkupModel? = null
@@ -214,6 +223,12 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         fun closePrompt() {
             currentInlay?.let { Disposer.dispose(it) }
             currentInlay = null
+            // Unregister the editor-wide Escape shortcut so Escape works normally again
+            promptCancelAction?.let { action ->
+                promptEditor?.let { editor -> action.unregisterCustomShortcutSet(editor.contentComponent) }
+            }
+            promptCancelAction = null
+            promptEditor = null
         }
 
         fun closeReview(revert: Boolean, project: Project?) {
@@ -286,9 +301,15 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             object : DumbAwareAction() {
                 override fun actionPerformed(e: AnActionEvent) = approve()
             }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), bar)
+            val escapeShortcuts = KeymapManager.getInstance().activeKeymap.getShortcuts(IdeActions.ACTION_EDITOR_ESCAPE)
+            val escapeSet = if (escapeShortcuts.isEmpty()) {
+                CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)) // fallback
+            } else {
+                CustomShortcutSet(*escapeShortcuts)
+            }
             object : DumbAwareAction() {
                 override fun actionPerformed(e: AnActionEvent) = reject()
-            }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)), bar)
+            }.registerCustomShortcutSet(escapeSet, bar)
 
             val properties = EditorEmbeddedComponentManager.Properties(
                 EditorEmbeddedComponentManager.ResizePolicy.none(),
