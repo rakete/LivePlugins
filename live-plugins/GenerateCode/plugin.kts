@@ -32,6 +32,7 @@ import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.wm.IdeFocusManager
+import com.intellij.psi.codeStyle.CodeStyleManager
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.dsl.builder.*
@@ -627,20 +628,50 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
     /**
      * Applies the generated code to the buffer (replacing the selection, or the
-     * whole file when nothing was selected) and opens an Approve/Reject review.
+     * whole file when nothing was selected), auto-indents the affected lines,
+     * and opens an Approve/Reject review.
      */
     private fun applyPatch(
         editor: EditorEx, startOffset: Int, endOffset: Int, newText: String,
         hadSelection: Boolean, originalText: String
     ) {
         val document = editor.document
+        val project = editor.project ?: return
 
-        WriteCommandAction.runWriteCommandAction(editor.project) {
+        // Created inside the write action *before* re-indentation, so it tracks
+        // the patch through indent changes and yields the final offsets.
+        var patchMarker: RangeMarker? = null
+
+        WriteCommandAction.runWriteCommandAction(project) {
             document.replaceString(startOffset, endOffset, newText)
+            patchMarker = document.createRangeMarker(startOffset, startOffset + newText.length, true)
+            val marker = patchMarker!!
+
+            // Select the inserted block so the auto-indent below acts on exactly
+            // the generated code, then deselect again so the user can inspect
+            // the green patch highlight.
+            val selection = editor.selectionModel
+            selection.setSelection(marker.startOffset, marker.endOffset)
+
+            val startLine = document.getLineNumber(marker.startOffset)
+            // Only re-indent the first line when the patch starts at a line start;
+            // otherwise the text before the patch on that line would be re-indented too.
+            val firstLine = if (marker.startOffset == document.getLineStartOffset(startLine)) startLine
+            else startLine + 1
+            val lastLine = document.getLineNumber(marker.endOffset)
+            if (firstLine <= lastLine) {
+                val codeStyle = CodeStyleManager.getInstance(project)
+                for (line in firstLine..lastLine) {
+                    codeStyle.adjustLineIndent(document, document.getLineStartOffset(line))
+                }
+            }
+
+            selection.removeSelection()
         }
 
-        // Track the patched range so reject works even if offsets shifted while inspecting
-        val marker = document.createRangeMarker(startOffset, startOffset + newText.length, true)
+        val marker = patchMarker
+        val patchStart = marker?.startOffset ?: startOffset
+        val patchEnd = marker?.endOffset ?: (startOffset + newText.length)
 
         // Highlight the replaced (changed) block, diff-style
         val attrs = TextAttributes().apply {
@@ -648,14 +679,14 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             errorStripeColor = JBColor(Color(0x4CAF50), Color(0x4CAF50))
         }
         val highlighter = editor.markupModel.addRangeHighlighter(
-            startOffset,
-            startOffset + newText.length,
+            patchStart,
+            patchEnd,
             HighlighterLayer.SELECTION - 1,
             attrs,
             HighlighterTargetArea.EXACT_RANGE
         )
 
-        editor.caretModel.moveToOffset(startOffset)
+        editor.caretModel.moveToOffset(patchStart)
         editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
 
         GenerateCodeState.reviewEditor = editor
@@ -665,10 +696,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         GenerateCodeState.reviewHighlighter = highlighter
         GenerateCodeState.reviewOriginalText = originalText
 
-        // Clear the active selection so the green patch highlight is visible
-        editor.selectionModel.removeSelection()
-
-        GenerateCodeState.showReviewBar(editor, startOffset)
+        GenerateCodeState.showReviewBar(editor, patchStart)
         show("Review the change, then Approve or Reject")
     }
 
