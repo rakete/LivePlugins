@@ -405,23 +405,35 @@ object GenerateCodeState {
         approveButton.addActionListener { approve() }
         rejectButton.addActionListener { reject() }
 
-        val bar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+        // Rounded "card" around the review controls, like the prompt card, so the
+        // bar stands out from the editor background
+        val card = object : JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)) {
+            override fun paintComponent(g: Graphics) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    val arc = JBUI.scale(12)
+                    g2.color = background
+                    g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    g2.color = JBColor.border()
+                    g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                } finally {
+                    g2.dispose()
+                }
+            }
+        }.apply {
             isOpaque = false
+            background = UIUtil.getTextFieldBackground()
+            border = JBUI.Borders.empty(8, 14)
             add(label)
             add(approveButton)
             add(rejectButton)
         }
 
-        val wrapper = JPanel(BorderLayout()).apply {
-            isOpaque = false
-            border = JBUI.Borders.empty(4, 4)
-            add(bar, BorderLayout.CENTER)
-        }
-
         // Enter approves, Escape rejects, like the prompt card
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = approve()
-        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), bar)
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), card)
         val escapeShortcuts = KeymapManager.getInstance().activeKeymap.getShortcuts(IdeActions.ACTION_EDITOR_ESCAPE)
         val escapeSet = if (escapeShortcuts.isEmpty()) {
             CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)) // fallback
@@ -430,7 +442,25 @@ object GenerateCodeState {
         }
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = reject()
-        }.registerCustomShortcutSet(escapeSet, bar)
+        }.registerCustomShortcutSet(escapeSet, card)
+
+        // Align the bar with the indentation of the anchor line, same trick as the
+        // prompt dialog: block inlays always start at the left text edge, so shift
+        // the card right by the leading whitespace width of the anchor line
+        val document = editor.document
+        val anchorLine = document.getLineNumber(anchorOffset)
+        val lineStart = document.getLineStartOffset(anchorLine)
+        val lineEnd = document.getLineEndOffset(anchorLine)
+        val anchorIndent =
+            document.getText(TextRange(lineStart, lineEnd)).takeWhile { it == ' ' || it == '\t' }
+        val indentedAnchorOffset = lineStart + anchorIndent.length
+        val indentX = editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(lineStart).x
+
+        val wrapper = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = javax.swing.border.EmptyBorder(JBUI.scale(4), indentX, JBUI.scale(4), JBUI.scale(4))
+            add(card, BorderLayout.CENTER)
+        }
 
         val properties = EditorEmbeddedComponentManager.Properties(
             EditorEmbeddedComponentManager.ResizePolicy.none(),
