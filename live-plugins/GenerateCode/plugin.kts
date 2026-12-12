@@ -183,6 +183,10 @@ object GenerateCodeState {
     var reviewOriginalText: String? = null
     var reviewBar: Inlay<*>? = null
 
+    // Submitted prompts, newest last; shared by all prompt dialogs in this session
+    val promptHistory = mutableListOf<String>()
+    const val MAX_PROMPT_HISTORY = 100
+
     fun closePrompt() {
         currentInlay?.let { Disposer.dispose(it) }
         currentInlay = null
@@ -474,13 +478,59 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             val request = textField.text.trim()
             GenerateCodeState.closePrompt()
             IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
-            if (request.isNotBlank()) generateAndApply(editor, startOffset, endOffset, request, hasSelection)
+            if (request.isNotBlank()) {
+                // Skip immediate repeats so recalling the last entry doesn't duplicate it
+                if (GenerateCodeState.promptHistory.lastOrNull() != request) {
+                    GenerateCodeState.promptHistory.add(request)
+                }
+                if (GenerateCodeState.promptHistory.size > GenerateCodeState.MAX_PROMPT_HISTORY) {
+                    GenerateCodeState.promptHistory.removeAt(0)
+                }
+                generateAndApply(editor, startOffset, endOffset, request, hasSelection)
+            }
         }
 
         fun cancel() {
             GenerateCodeState.closePrompt()
             IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
         }
+
+        // -- Prompt history: ↑ = older, ↓ = newer, no wrap-around ------------------
+        // historyIndex == promptHistory.size is the "current input" slot; smaller
+        // values index into the history. savedDraft keeps whatever was typed before
+        // the first ↑, so scrolling back down to the current slot restores it.
+        var historyIndex = GenerateCodeState.promptHistory.size
+        var savedDraft: String? = null
+
+        fun showHistoryEntry(index: Int) {
+            val history = GenerateCodeState.promptHistory
+            historyIndex = index
+            val text = if (index == history.size) {
+                val draft = savedDraft ?: ""
+                savedDraft = null
+                draft
+            } else history[index]
+            textField.text = text
+            textField.caretPosition = text.length
+        }
+
+        fun historyUp() {
+            if (historyIndex == 0) return  // oldest entry reached: no wrap
+            if (historyIndex == GenerateCodeState.promptHistory.size) savedDraft = textField.text
+            showHistoryEntry(historyIndex - 1)
+        }
+
+        fun historyDown() {
+            if (historyIndex == GenerateCodeState.promptHistory.size) return  // current input reached: no wrap
+            showHistoryEntry(historyIndex + 1)
+        }
+
+        object : DumbAwareAction() {
+            override fun actionPerformed(e: AnActionEvent) = historyUp()
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0)), textField)
+        object : DumbAwareAction() {
+            override fun actionPerformed(e: AnActionEvent) = historyDown()
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0)), textField)
 
         // Component-local shortcuts win over editor actions (EditorEnter / EditorEscape)
         object : DumbAwareAction() {
@@ -495,6 +545,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         val cancelAction = object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = cancel()
         }
+
         // Cancel when Escape is pressed while the prompt is focused...
         cancelAction.registerCustomShortcutSet(escapeSet, textField)
         // ...or anywhere in the current editor buffer
