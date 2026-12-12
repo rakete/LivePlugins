@@ -184,9 +184,27 @@ object GenerateCodeState {
     var reviewOriginalText: String? = null
     var reviewBar: Inlay<*>? = null
 
-    // Submitted prompts, newest last; shared by all prompt dialogs in this session
-    val promptHistory = mutableListOf<String>()
+    // Submitted prompts, newest last; shared by all prompt dialogs, persisted
+// across IDE restarts via PropertiesComponent
+    private const val HISTORY_KEY = "generateCode.promptHistory"
+    private val historyProps = PropertiesComponent.getInstance()
+
+    val promptHistory: MutableList<String> = loadHistory()
     const val MAX_PROMPT_HISTORY = 100
+
+    private fun loadHistory(): MutableList<String> =
+        historyProps.getValue(HISTORY_KEY, "[]")
+            ?.let { stored ->
+                runCatching { gson.fromJson(stored, Array<String>::class.java).toList() }.getOrNull()
+            }
+            ?.takeLast(MAX_PROMPT_HISTORY)
+            ?.toMutableList()
+            ?: mutableListOf()
+
+    /** Call after every mutation of [promptHistory]. */
+    fun saveHistory() {
+        historyProps.setValue(HISTORY_KEY, gson.toJson(promptHistory.takeLast(MAX_PROMPT_HISTORY)))
+    }
 
     fun closePrompt() {
         currentInlay?.let { Disposer.dispose(it) }
@@ -487,6 +505,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
                 if (GenerateCodeState.promptHistory.size > GenerateCodeState.MAX_PROMPT_HISTORY) {
                     GenerateCodeState.promptHistory.removeAt(0)
                 }
+                GenerateCodeState.saveHistory()
                 generateAndApply(editor, startOffset, endOffset, request, hasSelection)
             }
         }
