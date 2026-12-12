@@ -405,26 +405,55 @@ object GenerateCodeState {
         approveButton.addActionListener { approve() }
         rejectButton.addActionListener { reject() }
 
-        // Rounded "card" around the review controls, like the prompt card, so the
-        // bar stands out from the editor background
-        val card = object : JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)) {
+        // Indentation of the anchor line, same trick as the prompt dialog
+        val document = editor.document
+        val anchorLine = document.getLineNumber(anchorOffset)
+        val lineStart = document.getLineStartOffset(anchorLine)
+        val lineEnd = document.getLineEndOffset(anchorLine)
+        val anchorIndent =
+            document.getText(TextRange(lineStart, lineEnd)).takeWhile { it == ' ' || it == '\t' }
+        val indentedAnchorOffset = lineStart + anchorIndent.length
+        val indentX = (editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(lineStart).x)
+            .coerceAtLeast(0)
+
+        // The strip spans the visible editor area
+        val editorWidth = editor.scrollingModel.visibleArea.width.takeIf { it > 0 }
+            ?: editor.contentComponent.width
+
+        val pad = JBUI.scale(8)
+        val gap = JBUI.scale(8)
+
+        // A single panel that does everything explicitly: paints the full-width,
+        // borderless background and places the children itself, so no layout
+        // manager interaction with the embedded component machinery can hide them
+        val bar = object : JPanel() {
             override fun paintComponent(g: Graphics) {
                 val g2 = g.create() as Graphics2D
                 try {
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                    val arc = JBUI.scale(12)
-                    g2.color = background
-                    g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
-                    g2.color = JBColor.border()
-                    g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    g2.color = UIUtil.getTextFieldBackground()
+                    g2.fillRect(0, 0, width, height)
                 } finally {
                     g2.dispose()
                 }
             }
+
+            // Children start at the line's indentation, vertically centered
+            override fun doLayout() {
+                var x = indentX + pad
+                for (child in components) {
+                    val ps = child.preferredSize
+                    child.setBounds(x, (height - ps.height) / 2, ps.width, ps.height)
+                    x += ps.width + gap
+                }
+            }
+
+            override fun getPreferredSize(): Dimension {
+                val childHeight = components.maxOfOrNull { it.preferredSize.height } ?: 0
+                return Dimension(editorWidth, childHeight + 2 * pad)
+            }
         }.apply {
+            layout = null  // JPanel() defaults to FlowLayout; we lay out manually
             isOpaque = false
-            background = UIUtil.getTextFieldBackground()
-            border = JBUI.Borders.empty(8, 14)
             add(label)
             add(approveButton)
             add(rejectButton)
@@ -433,7 +462,7 @@ object GenerateCodeState {
         // Enter approves, Escape rejects, like the prompt card
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = approve()
-        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), card)
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), bar)
         val escapeShortcuts = KeymapManager.getInstance().activeKeymap.getShortcuts(IdeActions.ACTION_EDITOR_ESCAPE)
         val escapeSet = if (escapeShortcuts.isEmpty()) {
             CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)) // fallback
@@ -442,25 +471,7 @@ object GenerateCodeState {
         }
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = reject()
-        }.registerCustomShortcutSet(escapeSet, card)
-
-        // Align the bar with the indentation of the anchor line, same trick as the
-        // prompt dialog: block inlays always start at the left text edge, so shift
-        // the card right by the leading whitespace width of the anchor line
-        val document = editor.document
-        val anchorLine = document.getLineNumber(anchorOffset)
-        val lineStart = document.getLineStartOffset(anchorLine)
-        val lineEnd = document.getLineEndOffset(anchorLine)
-        val anchorIndent =
-            document.getText(TextRange(lineStart, lineEnd)).takeWhile { it == ' ' || it == '\t' }
-        val indentedAnchorOffset = lineStart + anchorIndent.length
-        val indentX = editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(lineStart).x
-
-        val wrapper = JPanel(BorderLayout()).apply {
-            isOpaque = false
-            border = javax.swing.border.EmptyBorder(JBUI.scale(4), indentX, JBUI.scale(4), JBUI.scale(4))
-            add(card, BorderLayout.CENTER)
-        }
+        }.registerCustomShortcutSet(escapeSet, bar)
 
         val properties = EditorEmbeddedComponentManager.Properties(
             EditorEmbeddedComponentManager.ResizePolicy.none(),
@@ -471,7 +482,7 @@ object GenerateCodeState {
             anchorOffset
         )
         val inlay = EditorEmbeddedComponentManager.getInstance()
-            .addComponent(editor, wrapper, properties) ?: return
+            .addComponent(editor, bar, properties) ?: return
         reviewBar = inlay as Inlay<*>?
         Disposer.register(inlay) { if (reviewBar === inlay) reviewBar = null }
 
