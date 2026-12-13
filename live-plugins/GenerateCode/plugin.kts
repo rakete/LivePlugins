@@ -14,8 +14,10 @@ import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Inlay
 import com.intellij.openapi.editor.RangeMarker
 import com.intellij.openapi.editor.ScrollType
+import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.impl.EditorEmbeddedComponentManager
+import com.intellij.openapi.editor.impl.FontInfo
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.MarkupModel
@@ -188,6 +190,7 @@ object GenerateCodeState {
     val reviewHighlighters = mutableListOf<RangeHighlighter>()
     var reviewOriginalText: String? = null
     var reviewBar: Inlay<*>? = null
+    val reviewInlays = mutableListOf<Inlay<*>>()
 
     // Submitted prompts, newest last; shared by all prompt dialogs, persisted
     // across IDE restarts via PropertiesComponent
@@ -231,6 +234,8 @@ object GenerateCodeState {
                 markupModel.removeHighlighter(highlighter)
             }
         }
+        reviewInlays.forEach { Disposer.dispose(it) }
+        reviewInlays.clear()
         reviewHighlighters.clear()
         reviewMarkupModel = null
         val marker = reviewMarker
@@ -397,6 +402,11 @@ object GenerateCodeState {
         val rawLines: List<String> // each starts with ' ', '+', or '-'
     )
 
+    /** A run of lines the diff removed; they used to sit at the start of line [patchLine] of the patched block. */
+    class DeletedBlock(val patchLine: Int, val lines: List<String>)
+
+    class DiffResult(val patchedText: String, val deletions: List<DeletedBlock>)
+
     private fun parseUnifiedDiffHunks(rawDiff: String): List<DiffHunk> {
         val lines = rawDiff.replace("\r\n", "\n").lines()
         val hunks = mutableListOf<DiffHunk>()
@@ -438,12 +448,12 @@ object GenerateCodeState {
      * matching context/removed lines near the hunk header's line hint (with fallback
      * to whitespace-trimmed matching if indentation drifted).
      */
-    fun applyUnifiedDiff(original: String, rawResponse: String): String? {
+    fun applyUnifiedDiff(original: String, rawResponse: String): DiffResult? {
         val cleanDiff = extractCode(rawResponse) ?: return null
         val normalizedOriginal = original.replace("\r\n", "\n")
 
         if (!cleanDiff.contains("@@")) {
-            if (normalizedOriginal.isBlank()) return cleanDiff.replace("\r\n", "\n")
+            if (normalizedOriginal.isBlank()) return DiffResult(cleanDiff.replace("\r\n", "\n"), emptyList())
             show("GenerateCode: response is not a valid unified diff")
             return null
         }
@@ -464,6 +474,7 @@ object GenerateCodeState {
         var searchStart = 0
         var lineOffset = 0
 
+        val deletions = mutableListOf<DeletedBlock>()
         for ((idx, hunk) in hunks.withIndex()) {
             val oldLines = hunk.rawLines.filter { !it.startsWith("+") }.map { it.substring(1) }
             val newLines = hunk.rawLines.filter { !it.startsWith("-") }.map { it.substring(1) }
@@ -519,14 +530,33 @@ object GenerateCodeState {
                 return null
             }
 
-            repeat(oldLines.size) { workLines.removeAt(matchPos) }
-            workLines.addAll(matchPos, newLines)
-            searchStart = matchPos + newLines.size
+            // Apply the hunk line by line, recording where '-' lines were removed so
+            // deleted content can be shown as red ghosts even inside modified blocks
+            var cursor = matchPos
+            var pending = mutableListOf<String>()
+            fun flushDeleted() {
+                if (pending.isNotEmpty()) {
+                    deletions += DeletedBlock(cursor, pending.toList())
+                    pending = mutableListOf()
+                }
+            }
+            for (hl in hunk.rawLines) {
+                val content = hl.substring(1)
+                when {
+                    hl.startsWith("-") -> pending += workLines.removeAt(cursor)
+                    hl.startsWith("+") -> { flushDeleted(); workLines.add(cursor, content); cursor++ }
+                    else -> { flushDeleted(); cursor++ }   // context line
+                }
+            }
+            flushDeleted()
+
+            searchStart = matchPos + hunk.rawLines.count { !it.startsWith("-") }
             lineOffset += newLines.size - oldLines.size
         }
 
         val joined = workLines.joinToString("\n")
-        return if (hadTrailingNewline && joined.isNotEmpty()) "$joined\n" else joined
+        val patched = if (hadTrailingNewline && joined.isNotEmpty()) "$joined\n" else joined
+        return DiffResult(patched, deletions)
     }
 
     fun showReviewBar(editor: EditorEx, anchorOffset: Int) {
@@ -631,6 +661,54 @@ object GenerateCodeState {
         // Focus the bar so Enter/Escape shortcuts reach it without a click first
         IdeFocusManager.getInstance(editor.project).requestFocus(approveButton, true)
     }
+}
+
+/** Paints the deleted lines of a diff hunk on a red background. */
+class DeletedLinesPanel(editor: EditorEx, rawLines: List<String>) : JPanel() {
+    private val font = editor.colorsScheme.getFont(EditorFontType.PLAIN)
+    private val fm = FontInfo.getFontMetrics(font, FontInfo.getFontRenderContext(editor.contentComponent))
+    private val lineHeight = editor.lineHeight
+    private val pad = JBUI.scale(4)
+    private val bg = JBColor(Color(0xFFE3E4), Color(0x4A2A2B))
+    private val fg = JBColor(Color(0xB3261E), Color(0xF2B8B5))
+
+    // Strip the indentation shared by all deleted lines and re-apply it as a left
+    // offset, so the ghost lines up with the surrounding code
+    private val indent: String
+    private val lines: List<String>
+    private val indentWidth: Int
+
+    init {
+        val nonBlank = rawLines.filter { it.isNotBlank() }
+        indent = nonBlank
+            .minByOrNull { it.takeWhile { c -> c == ' ' || c == '\t' }.length }
+            ?.takeWhile { c -> c == ' ' || c == '\t' }
+            ?: ""
+        indentWidth = fm.stringWidth(indent)
+        lines = rawLines.map { it.removePrefix(indent).replace("\t", "    ") }
+        isOpaque = false
+        setFont(font)
+    }
+
+    override fun paintComponent(g: Graphics) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.font = font
+            g2.color = bg
+            g2.fillRect(0, 0, width, height)
+            g2.color = fg
+            var y = (lineHeight - fm.height) / 2 + fm.ascent
+            for (line in lines) {
+                g2.drawString(line, indentWidth, y)
+                y += lineHeight
+            }
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    override fun getPreferredSize(): Dimension =
+        Dimension(indentWidth + (lines.maxOfOrNull { fm.stringWidth(it) } ?: 0) + pad, lines.size * lineHeight)
 }
 
 class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
@@ -823,15 +901,16 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         Thread {
             val prompt = GenerateCodeState.buildUserPrompt(request, originalText, fileText, fileName, language)
             val rawResponse = GenerateCodeState.fetchCompletion(prompt)
-            val patchedText = rawResponse?.let { GenerateCodeState.applyUnifiedDiff(originalText, it) }
+            val result = rawResponse?.let { GenerateCodeState.applyUnifiedDiff(originalText, it) }
             ApplicationManager.getApplication().invokeLater {
                 if (project?.isDisposed == true) return@invokeLater
+                val patchedText = result?.patchedText
                 if (patchedText == null) {
                     if (rawResponse.isNullOrBlank()) {
                         show("GenerateCode: empty or failed response")
                     }
                 } else {
-                    applyPatch(editor, startOffset, endOffset, patchedText, hadSelection, originalText)
+                    applyPatch(editor, startOffset, endOffset, patchedText, result.deletions, hadSelection, originalText)
                 }
             }
         }.apply {
@@ -847,7 +926,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
      */
     private fun applyPatch(
         editor: EditorEx, startOffset: Int, endOffset: Int, newText: String,
-        hadSelection: Boolean, originalText: String
+        deletions: List<GenerateCodeState.DeletedBlock>, hadSelection: Boolean, originalText: String
     ) {
         val document = editor.document
         val project = editor.project ?: return
@@ -923,6 +1002,9 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         val highlighters = mutableListOf<RangeHighlighter>()
         var firstChangeOffset: Int? = null
 
+        val originalLines = originalText.removeSuffix("\n").split('\n')
+        val finalNewLineCount = finalNewText.split('\n').size
+
         for (fragment in fragments) {
             val changeStartLine = baseLine + fragment.startLine2
             val changeEndLine = baseLine + fragment.endLine2
@@ -943,7 +1025,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
                     )
                 }
             } else {
-                // Pure deletion: mark the line boundary where lines were removed
+                // Pure deletion: keep the error-stripe marker...
                 val delLine = changeStartLine.coerceIn(0, (document.lineCount - 1).coerceAtLeast(0))
                 val offset = document.getLineStartOffset(delLine)
                 if (firstChangeOffset == null) firstChangeOffset = offset
@@ -955,6 +1037,24 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
                     HighlighterTargetArea.LINES_IN_RANGE
                 )
             }
+        }
+
+        // Red ghosts for deleted lines, taken from the diff's '-' lines; line indices
+        // are stable across the re-indent, unlike offsets
+        for (deletion in deletions) {
+            val anchorOffset = if (deletion.patchLine >= finalNewLineCount) document.textLength
+            else document.getLineStartOffset((baseLine + deletion.patchLine).coerceIn(0, document.lineCount - 1))
+            val properties = EditorEmbeddedComponentManager.Properties(
+                EditorEmbeddedComponentManager.ResizePolicy.none(),
+                null,   // gutter icon renderer
+                true,   // relatesToPrecedingText
+                true,   // show above the line that now follows the deleted lines
+                0,      // priority
+                anchorOffset
+            )
+            EditorEmbeddedComponentManager.getInstance()
+                .addComponent(editor, DeletedLinesPanel(editor, deletion.lines), properties)
+                ?.let { GenerateCodeState.reviewInlays.add(it as Inlay<*>) }
         }
 
         val focusOffset = firstChangeOffset ?: patchStart
