@@ -882,7 +882,13 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         GenerateCodeState.currentInlay = inlay as Inlay<*>?
         Disposer.register(inlay) { if (GenerateCodeState.currentInlay === inlay) GenerateCodeState.currentInlay = null }
 
-        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        // Scroll the start of the selection into view instead of the caret: the caret
+        // often sits at the selection end, so for selections taller than the screen
+        // the prompt (anchored above the selection's first line) would open off-screen
+        // above. Scrolling one line further up keeps the inlay above the anchor line
+        // from being clipped at the top edge.
+        val scrollOffset = if (anchorLine > 0) document.getLineStartOffset(anchorLine - 1) else anchorOffset
+        editor.scrollingModel.scrollTo(editor.offsetToLogicalPosition(scrollOffset), ScrollType.MAKE_VISIBLE)
         IdeFocusManager.getInstance(editor.project).requestFocus(textField, true)
     }
 
