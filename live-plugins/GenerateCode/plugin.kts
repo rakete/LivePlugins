@@ -277,7 +277,7 @@ object GenerateCodeState {
   - Read user request carefully and modify the selected code block to solve the request.
   - The code block given below is a selection in the current file, do not suggest changes outside of this code block.
   - Use other code in the code context as reference only; do not modify them.
-  - If the request cannot be answered by only modifying the selected code block, do not suggest any changes.
+  - If the request cannot be answered by only modifying the selected code block, do not suggest any changes. Explain why using the `CANNOT_CHANGE:` format below.
 
 - **Output Format (Unified Diff):**
   - Return ONLY a standard unified diff (`--- a/selection`, `+++ b/selection`, `@@ -l,s +l,s @@`) representing the changes to the selected code block, without any explanation or additional text.
@@ -285,6 +285,11 @@ object GenerateCodeState {
   - Prefix added lines with `+` and removed lines with `-`.
   - Line numbers in `@@ ... @@` are relative to the selected code block (starting at line 1).
   - Do not ask questions or seek clarification from the user.
+
+- **When You Cannot Change the Code:**
+  - If you cannot fulfill the request by modifying only the selected code block (for example, it would require changes outside the selection, the request is ambiguous, or it is not possible), do not return a diff.
+  - Instead, respond with a single line in this exact form: `CANNOT_CHANGE: <reason>` where `<reason>` briefly explains why the change is not possible and what the user could change in their request to make it possible.
+  - Do not ask questions or add any other text.
 
 - **Maintain Code Integrity:**
   - Preserve the existing coding style and conventions, including indentation, naming practices, and formatting.
@@ -386,19 +391,35 @@ object GenerateCodeState {
     }
 
     /** Strips reasoning blocks, markdown code fences and stray whitespace. */
-    fun extractCode(raw: String): String? {
-        // Remove complete <think>…</think> blocks, and also truncated ones
-        // (no closing tag, e.g. cut off by max_tokens or the stop sequence)
+    fun cleanResponse(raw: String): String {
         var text = Regex("(?s)<think>.*?(</think>|\\Z)").replace(raw, "").trim()
         if (text.startsWith("```")) {
-            // Drop the opening fence (with its language tag) and cut at the closing one
             text = text.removePrefix("```")
             text = text.substringAfter('\n', "")
             text = text.substringBeforeLast("```")
         } else {
             text = text.substringBeforeLast("```")
         }
-        return text.trim().takeIf { it.isNotBlank() }
+        return text.trim()
+    }
+
+    fun extractCode(raw: String): String? = cleanResponse(raw).takeIf { it.isNotBlank() }
+
+    /**
+     * Explanation when the LLM reports it cannot change the code. Recognises
+     * `CANNOT_CHANGE:`; as a fallback, any non-diff response for a non-empty
+     * block is treated as the explanation (models don't always use the marker).
+     */
+    fun extractReason(rawResponse: String, originalIsBlank: Boolean): String? {
+        val cleaned = cleanResponse(rawResponse)
+        if (cleaned.isBlank()) return null
+        val marker = "CANNOT_CHANGE:"
+        if (cleaned.startsWith(marker, ignoreCase = true)) {
+            return cleaned.substring(marker.length).trim().takeIf { it.isNotBlank() }
+        }
+        if (cleaned.contains("@@")) return null   // it's a diff, not a reason
+        if (originalIsBlank) return null          // plain code for an empty block
+        return cleaned
     }
 
     private class DiffHunk(
@@ -813,24 +834,89 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             add(promptScroll, BorderLayout.CENTER)
         }
 
+        val reasonContainer = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply { isOpaque = false }
+
+        val wrapper = object : JPanel(BorderLayout()) {
+            override fun getPreferredSize(): Dimension = Dimension(
+                totalWidth,
+                card.preferredSize.height + reasonContainer.preferredSize.height + JBUI.scale(2) * 2
+            )
+        }.apply {
+            isOpaque = false
+            border = javax.swing.border.EmptyBorder(JBUI.scale(2), indentX, JBUI.scale(2), JBUI.scale(2))
+            add(card, BorderLayout.NORTH)
+            add(reasonContainer, BorderLayout.SOUTH)
+        }
+
+        var generating = false
+        var promptClosed = false
+
+        fun clearReason() {
+            if (reasonContainer.componentCount == 0) return
+            reasonContainer.removeAll()
+            reasonContainer.revalidate(); reasonContainer.repaint()
+            wrapper.revalidate()
+        }
+
+        fun showReason(reason: String) {
+            val font = editor.colorsScheme.getFont(EditorFontType.PLAIN)
+            val fm = FontInfo.getFontMetrics(font, FontInfo.getFontRenderContext(editor.contentComponent))
+            val maxWidth = (totalWidth - indentX - JBUI.scale(28)).coerceAtLeast(JBUI.scale(80))
+            val wrapped = reason.replace("\r\n", "\n").split("\n").flatMap { line ->
+                if (fm.stringWidth(line) <= maxWidth) return@flatMap listOf(line)
+                val out = mutableListOf<String>()
+                var current = ""
+                for (word in line.split(' ')) {
+                    val candidate = if (current.isEmpty()) word else "$current $word"
+                    if (fm.stringWidth(candidate) > maxWidth && current.isNotEmpty()) {
+                        out += current; current = word
+                    } else current = candidate
+                }
+                if (current.isNotEmpty()) out += current
+                out
+            }
+            reasonContainer.removeAll()
+            reasonContainer.add(DeletedLinesPanel(editor, listOf("The LLM could not change the code:") + wrapped))
+            reasonContainer.revalidate(); reasonContainer.repaint()
+            wrapper.revalidate()
+            IdeFocusManager.getInstance(editor.project).requestFocus(promptArea, true)
+        }
+
         fun submit() {
             val request = promptArea.text.trim()
-            GenerateCodeState.closePrompt()
-            IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
-            if (request.isNotBlank()) {
-                // Skip immediate repeats so recalling the last entry doesn't duplicate it
-                if (GenerateCodeState.promptHistory.lastOrNull() != request) {
-                    GenerateCodeState.promptHistory.add(request)
-                }
-                if (GenerateCodeState.promptHistory.size > GenerateCodeState.MAX_PROMPT_HISTORY) {
-                    GenerateCodeState.promptHistory.removeAt(0)
-                }
-                GenerateCodeState.saveHistory()
-                generateAndApply(editor, startOffset, endOffset, request, hasSelection)
+            if (request.isBlank()) {
+                GenerateCodeState.closePrompt()
+                IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
+                return
             }
+            if (generating) return
+            generating = true
+            clearReason()
+            if (GenerateCodeState.promptHistory.lastOrNull() != request) {
+                GenerateCodeState.promptHistory.add(request)
+            }
+            if (GenerateCodeState.promptHistory.size > GenerateCodeState.MAX_PROMPT_HISTORY) {
+                GenerateCodeState.promptHistory.removeAt(0)
+            }
+            GenerateCodeState.saveHistory()
+            generateAndApply(
+                editor, startOffset, endOffset, request, hasSelection,
+                onReason = { reason ->
+                    generating = false
+                    if (!promptClosed) showReason(reason)
+                },
+                onSuccess = {
+                    generating = false
+                    promptClosed = true
+                    GenerateCodeState.closePrompt()
+                    IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
+                }
+            )
         }
 
         fun cancel() {
+            promptClosed = true
+            generating = false
             GenerateCodeState.closePrompt()
             IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
         }
@@ -941,16 +1027,6 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             anchorOffset
         )
 
-        val wrapper = object : JPanel(BorderLayout()) {
-            // Follow the card's preferred height so the inlay grows with the prompt
-            override fun getPreferredSize(): Dimension =
-                Dimension(totalWidth, card.preferredSize.height + JBUI.scale(2) * 2)
-        }.apply {
-            isOpaque = false
-            border = javax.swing.border.EmptyBorder(JBUI.scale(2), indentX, JBUI.scale(2), JBUI.scale(2))
-            add(card, BorderLayout.CENTER)
-        }
-
         promptArea.document.addDocumentListener(object : DocumentListener {
             override fun insertUpdate(e: DocumentEvent) = wrapper.revalidate()
             override fun removeUpdate(e: DocumentEvent) = wrapper.revalidate()
@@ -974,10 +1050,11 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
     }
 
     private fun generateAndApply(
-        editor: EditorEx, startOffset: Int, endOffset: Int, request: String, hadSelection: Boolean
+        editor: EditorEx, startOffset: Int, endOffset: Int, request: String, hadSelection: Boolean,
+        onReason: (String) -> Unit,
+        onSuccess: () -> Unit
     ) {
         val project = editor.project
-        // Gather all editor state on the dispatch thread before going to the background
         val originalText = editor.document.getText(TextRange(startOffset, endOffset))
         val fileText = editor.document.text
         val fileName = editor.virtualFile?.name ?: "untitled"
@@ -988,16 +1065,24 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         Thread {
             val prompt = GenerateCodeState.buildUserPrompt(request, originalText, fileText, fileName, language)
             val rawResponse = GenerateCodeState.fetchCompletion(prompt)
-            val result = rawResponse?.let { GenerateCodeState.applyUnifiedDiff(originalText, it) }
+            val reason = rawResponse?.let { GenerateCodeState.extractReason(it, originalText.isBlank()) }
+            val result = if (reason == null) {
+                rawResponse?.let { GenerateCodeState.applyUnifiedDiff(originalText, it) }
+            } else null
             ApplicationManager.getApplication().invokeLater {
                 if (project?.isDisposed == true) return@invokeLater
-                val patchedText = result?.patchedText
-                if (patchedText == null) {
-                    if (rawResponse.isNullOrBlank()) {
-                        show("GenerateCode: empty or failed response")
+                when {
+                    reason != null -> onReason(reason)
+                    result?.patchedText != null -> {
+                        onSuccess()
+                        applyPatch(editor, startOffset, endOffset, result.patchedText, result.deletions, hadSelection, originalText)
                     }
-                } else {
-                    applyPatch(editor, startOffset, endOffset, patchedText, result.deletions, hadSelection, originalText)
+                    else -> onReason(
+                        if (rawResponse.isNullOrBlank())
+                            "The request failed or returned an empty response. Try rephrasing your prompt."
+                        else
+                            "The response was not a valid unified diff. Try rephrasing your prompt."
+                    )
                 }
             }
         }.apply {
