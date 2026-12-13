@@ -2,6 +2,8 @@
 import com.google.gson.JsonObject
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.credentialStore.generateServiceName
+import com.intellij.diff.comparison.ComparisonManager
+import com.intellij.diff.comparison.ComparisonPolicy
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.ide.util.PropertiesComponent
@@ -25,6 +27,7 @@ import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.options.ConfigurableEP
+import com.intellij.openapi.progress.DumbProgressIndicator
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
@@ -49,6 +52,7 @@ import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.KeyStroke
+import kotlin.math.abs
 
 // ---------------------------------------------------------------------------
 // Settings (application-level; token lives in the IDE Password Safe).
@@ -180,12 +184,12 @@ object GenerateCodeState {
     var reviewHadSelection = false
     var reviewMarkupModel: MarkupModel? = null
     var reviewMarker: RangeMarker? = null
-    var reviewHighlighter: RangeHighlighter? = null
+    val reviewHighlighters = mutableListOf<RangeHighlighter>()
     var reviewOriginalText: String? = null
     var reviewBar: Inlay<*>? = null
 
     // Submitted prompts, newest last; shared by all prompt dialogs, persisted
-// across IDE restarts via PropertiesComponent
+    // across IDE restarts via PropertiesComponent
     private const val HISTORY_KEY = "generateCode.promptHistory"
     private val historyProps = PropertiesComponent.getInstance()
 
@@ -221,12 +225,13 @@ object GenerateCodeState {
         reviewBar?.let { Disposer.dispose(it) }
         reviewBar = null
         val markupModel = reviewMarkupModel
-        val highlighter = reviewHighlighter
-        if (markupModel != null && highlighter != null) {
-            markupModel.removeHighlighter(highlighter)
+        if (markupModel != null) {
+            for (highlighter in reviewHighlighters) {
+                markupModel.removeHighlighter(highlighter)
+            }
         }
+        reviewHighlighters.clear()
         reviewMarkupModel = null
-        reviewHighlighter = null
         val marker = reviewMarker
         reviewMarker = null
         val original = reviewOriginalText
@@ -264,21 +269,22 @@ object GenerateCodeState {
   - Use other code in the code context as reference only; do not modify them.
   - If the request cannot be answered by only modifying the selected code block, do not suggest any changes.
 
-- **Constraints:**
-  - The answer must only contain the modified code block without any explanation or additional text.
-  - The original code block should be directly replaceable by the modified code block from your answer.
+- **Output Format (Unified Diff):**
+  - Return ONLY a standard unified diff (`--- a/selection`, `+++ b/selection`, `@@ -l,s +l,s @@`) representing the changes to the selected code block, without any explanation or additional text.
+  - Include 3 lines of unchanged context before and after each change, prefixed with a single space ` `.
+  - Prefix added lines with `+` and removed lines with `-`.
+  - Line numbers in `@@ ... @@` are relative to the selected code block (starting at line 1).
   - Do not ask questions or seek clarification from the user.
 
 - **Maintain Code Integrity:**
   - Preserve the existing coding style and conventions, including indentation, naming practices, and formatting.
-  - If the code block is indented using tabs, also indent the modified code block in your answer with tabs. The same applies for spaces.
-  - Ensure that after replacing the code block with your suggestion, the resulting code is fully functional and error-free.
-  - When modifying the code block, never skip unchanged lines and return the full modified code block line by line."""
+  - If the code block is indented using tabs, also indent the diff lines with tabs. The same applies for spaces.
+  - Ensure that after applying your diff, the resulting code is fully functional and error-free."""
 
     /** Placeholders in the user-message template: {request}, {selection}, {fileText}, {fileName}, {language} */
     const val DEFAULT_USER_TEMPLATE = """{request}
 
-**Code block to modify** (return only the modified version of this code block):
+**Code block to modify** (return only a unified diff for this code block):
 ```{language}
 {selection}
 
@@ -286,9 +292,7 @@ object GenerateCodeState {
 
 **Current file:** File path: {fileName}
 
-```{language}
 {fileText}
-```
 ```"""
 
     // The user-message template is injected from top-level script code (where
@@ -380,11 +384,148 @@ object GenerateCodeState {
             // Drop the opening fence (with its language tag) and cut at the closing one
             text = text.removePrefix("```")
             text = text.substringAfter('\n', "")
-            text = text.substringBefore("```")
+            text = text.substringBeforeLast("```")
         } else {
-            text = text.substringBefore("```")
+            text = text.substringBeforeLast("```")
         }
         return text.trim().takeIf { it.isNotBlank() }
+    }
+
+    private class DiffHunk(
+        val expectedOldLine: Int, // 0-based hint from @@ -l,s +l,s @@
+        val rawLines: List<String> // each starts with ' ', '+', or '-'
+    )
+
+    private fun parseUnifiedDiffHunks(rawDiff: String): List<DiffHunk> {
+        val lines = rawDiff.replace("\r\n", "\n").lines()
+        val hunks = mutableListOf<DiffHunk>()
+        val headerRegex = Regex("""^@@\s*-(\d+)(?:,\d+)?\s*\+(\d+)(?:,\d+)?\s*@@.*$""")
+        var i = 0
+
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.startsWith("@@")) {
+                val match = headerRegex.matchEntire(line)
+                val startOld = (match?.groupValues?.get(1)?.toIntOrNull() ?: 1).coerceAtLeast(1) - 1
+                i++
+                val hunkLines = mutableListOf<String>()
+                while (i < lines.size && !lines[i].startsWith("@@") && !lines[i].startsWith("--- ") && !lines[i].startsWith("+++ ")) {
+                    val hl = lines[i]
+                    when {
+                        hl.startsWith("+") || hl.startsWith("-") || hl.startsWith(" ") -> hunkLines += hl
+                        hl.startsWith("\\") -> { /* ignore "\ No newline at end of file" */ }
+                        else -> hunkLines += " $hl" // bare context line (e.g. empty line without leading space)
+                    }
+                    i++
+                }
+                // Trim trailing artificial blank line if split() produced one at the very end of the diff
+                if (i == lines.size && hunkLines.lastOrNull() == " ") {
+                    hunkLines.removeAt(hunkLines.lastIndex)
+                }
+                if (hunkLines.isNotEmpty()) {
+                    hunks += DiffHunk(startOld, hunkLines)
+                }
+            } else {
+                i++
+            }
+        }
+        return hunks
+    }
+
+    /**
+     * Parses a unified diff from [rawResponse] and applies its hunks to [original],
+     * matching context/removed lines near the hunk header's line hint (with fallback
+     * to whitespace-trimmed matching if indentation drifted).
+     */
+    fun applyUnifiedDiff(original: String, rawResponse: String): String? {
+        val cleanDiff = extractCode(rawResponse) ?: return null
+        val normalizedOriginal = original.replace("\r\n", "\n")
+
+        if (!cleanDiff.contains("@@")) {
+            if (normalizedOriginal.isBlank()) return cleanDiff.replace("\r\n", "\n")
+            show("GenerateCode: response is not a valid unified diff")
+            return null
+        }
+
+        val hunks = parseUnifiedDiffHunks(cleanDiff)
+        if (hunks.isEmpty()) {
+            show("GenerateCode: no diff hunks found in response")
+            return null
+        }
+
+        val hadTrailingNewline = normalizedOriginal.endsWith("\n")
+        val workLines = if (normalizedOriginal.isEmpty()) {
+            mutableListOf()
+        } else {
+            normalizedOriginal.removeSuffix("\n").split("\n").toMutableList()
+        }
+
+        var searchStart = 0
+        var lineOffset = 0
+
+        for ((idx, hunk) in hunks.withIndex()) {
+            val oldLines = hunk.rawLines.filter { !it.startsWith("+") }.map { it.substring(1) }
+            val newLines = hunk.rawLines.filter { !it.startsWith("-") }.map { it.substring(1) }
+
+            if (oldLines.isEmpty()) {
+                // Pure insertion hunk
+                val insertAt = (hunk.expectedOldLine + lineOffset).coerceIn(searchStart, workLines.size)
+                workLines.addAll(insertAt, newLines)
+                searchStart = insertAt + newLines.size
+                lineOffset += newLines.size
+                continue
+            }
+
+            val hintIndex = (hunk.expectedOldLine + lineOffset).coerceIn(searchStart, workLines.size)
+
+            fun findMatch(ignoreTrailingWs: Boolean, ignoreAllLeadingTrailingWs: Boolean): Int {
+                val maxStart = workLines.size - oldLines.size
+                if (maxStart < 0) return -1
+
+                fun matchesAt(pos: Int): Boolean {
+                    for (j in oldLines.indices) {
+                        val a = workLines[pos + j]
+                        val b = oldLines[j]
+                        val eq = when {
+                            ignoreAllLeadingTrailingWs -> a.trim() == b.trim()
+                            ignoreTrailingWs -> a.trimEnd() == b.trimEnd()
+                            else -> a == b
+                        }
+                        if (!eq) return false
+                    }
+                    return true
+                }
+
+                // Prefer matches >= searchStart closest to hintIndex, then fallback to earlier in the block
+                val forwardCandidates = (searchStart..maxStart).sortedBy { abs(it - hintIndex) }
+                for (pos in forwardCandidates) {
+                    if (matchesAt(pos)) return pos
+                }
+                for (pos in 0 until searchStart.coerceAtMost(maxStart + 1)) {
+                    if (matchesAt(pos)) return pos
+                }
+                return -1
+            }
+
+            val matchPos = findMatch(ignoreTrailingWs = false, ignoreAllLeadingTrailingWs = false)
+                .takeIf { it >= 0 }
+                ?: findMatch(ignoreTrailingWs = true, ignoreAllLeadingTrailingWs = false)
+                    .takeIf { it >= 0 }
+                ?: findMatch(ignoreTrailingWs = true, ignoreAllLeadingTrailingWs = true)
+
+            if (matchPos < 0) {
+                show("GenerateCode: failed to apply diff hunk #${idx + 1}")
+                return null
+            }
+
+            repeat(oldLines.size) { workLines.removeAt(matchPos) }
+            workLines.addAll(matchPos, newLines)
+            searchStart = matchPos + newLines.size
+            lineOffset += newLines.size - oldLines.size
+        }
+
+        val joined = workLines.joinToString("\n")
+        return if (hadTrailingNewline && joined.isNotEmpty()) "$joined\n" else joined
     }
 
     fun showReviewBar(editor: EditorEx, anchorOffset: Int) {
@@ -407,7 +548,7 @@ object GenerateCodeState {
 
         // Indentation of the anchor line, same trick as the prompt dialog
         val document = editor.document
-        val anchorLine = document.getLineNumber(anchorOffset)
+        val anchorLine = document.getLineNumber(anchorOffset.coerceIn(0, document.textLength))
         val lineStart = document.getLineStartOffset(anchorLine)
         val lineEnd = document.getLineEndOffset(anchorLine)
         val anchorIndent =
@@ -479,7 +620,7 @@ object GenerateCodeState {
             true,
             true,
             0,
-            anchorOffset
+            anchorOffset.coerceIn(0, document.textLength)
         )
         val inlay = EditorEmbeddedComponentManager.getInstance()
             .addComponent(editor, bar, properties) ?: return
@@ -670,13 +811,16 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
         Thread {
             val prompt = GenerateCodeState.buildUserPrompt(request, originalText, fileText, fileName, language)
-            val code = GenerateCodeState.fetchCompletion(prompt)?.let { GenerateCodeState.extractCode(it) }
+            val rawResponse = GenerateCodeState.fetchCompletion(prompt)
+            val patchedText = rawResponse?.let { GenerateCodeState.applyUnifiedDiff(originalText, it) }
             ApplicationManager.getApplication().invokeLater {
                 if (project?.isDisposed == true) return@invokeLater
-                if (code.isNullOrBlank()) {
-                    show("GenerateCode: empty or failed response")
+                if (patchedText == null) {
+                    if (rawResponse.isNullOrBlank()) {
+                        show("GenerateCode: empty or failed response")
+                    }
                 } else {
-                    applyPatch(editor, startOffset, endOffset, code, hadSelection, originalText)
+                    applyPatch(editor, startOffset, endOffset, patchedText, hadSelection, originalText)
                 }
             }
         }.apply {
@@ -687,9 +831,8 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
     }
 
     /**
-     * Applies the generated code to the buffer (replacing the selection, or the
-     * whole file when nothing was selected), auto-indents the affected lines,
-     * and opens an Approve/Reject review.
+     * Applies the patched text to the buffer, auto-indents only the modified lines,
+     * highlights individual changed hunks, and opens an Approve/Reject review.
      */
     private fun applyPatch(
         editor: EditorEx, startOffset: Int, endOffset: Int, newText: String,
@@ -697,9 +840,20 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
     ) {
         val document = editor.document
         val project = editor.project ?: return
+        val comparisonManager = ComparisonManager.getInstance()
 
-        // Created inside the write action *before* re-indentation, so it tracks
-        // the patch through indent changes and yields the final offsets.
+        // Find changed line ranges before formatting so we only re-indent touched lines
+        val preFragments = comparisonManager.compareLines(
+            originalText,
+            newText,
+            ComparisonPolicy.DEFAULT,
+            DumbProgressIndicator.INSTANCE
+        )
+        if (preFragments.isEmpty()) {
+            show("GenerateCode: no changes to apply")
+            return
+        }
+
         var patchMarker: RangeMarker? = null
 
         WriteCommandAction.runWriteCommandAction(project) {
@@ -707,56 +861,104 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             patchMarker = document.createRangeMarker(startOffset, startOffset + newText.length, true)
             val marker = patchMarker!!
 
-            // Select the inserted block so the auto-indent below acts on exactly
-            // the generated code, then deselect again so the user can inspect
-            // the green patch highlight.
             val selection = editor.selectionModel
-            selection.setSelection(marker.startOffset, marker.endOffset)
+            selection.removeSelection()
 
-            val startLine = document.getLineNumber(marker.startOffset)
-            // Only re-indent the first line when the patch starts at a line start;
-            // otherwise the text before the patch on that line would be re-indented too.
-            val firstLine = if (marker.startOffset == document.getLineStartOffset(startLine)) startLine
-            else startLine + 1
-            val lastLine = document.getLineNumber(marker.endOffset)
-            if (firstLine <= lastLine) {
-                val codeStyle = CodeStyleManager.getInstance(project)
-                for (line in firstLine..lastLine) {
-                    codeStyle.adjustLineIndent(document, document.getLineStartOffset(line))
+            val baseLine = document.getLineNumber(marker.startOffset)
+            val protectFirstLine = marker.startOffset != document.getLineStartOffset(baseLine)
+            val codeStyle = CodeStyleManager.getInstance(project)
+
+            for (fragment in preFragments) {
+                if (fragment.startLine2 < fragment.endLine2) {
+                    val firstLine = (baseLine + fragment.startLine2).let {
+                        if (it == baseLine && protectFirstLine) it + 1 else it
+                    }
+                    val lastLine = (baseLine + fragment.endLine2 - 1).coerceAtMost(document.lineCount - 1)
+                    for (line in firstLine..lastLine) {
+                        if (line in 0 until document.lineCount) {
+                            codeStyle.adjustLineIndent(document, document.getLineStartOffset(line))
+                        }
+                    }
                 }
             }
-
-            selection.removeSelection()
         }
 
-        val marker = patchMarker
-        val patchStart = marker?.startOffset ?: startOffset
-        val patchEnd = marker?.endOffset ?: (startOffset + newText.length)
+        val marker = patchMarker ?: return
+        val patchStart = marker.startOffset
+        val patchEnd = marker.endOffset
+        val finalNewText = document.getText(TextRange(patchStart, patchEnd))
 
-        // Highlight the replaced (changed) block, diff-style
-        val attrs = TextAttributes().apply {
+        // Re-diff against the final (re-indented) buffer text for exact highlight ranges
+        val fragments = comparisonManager.compareLines(
+            originalText,
+            finalNewText,
+            ComparisonPolicy.DEFAULT,
+            DumbProgressIndicator.INSTANCE
+        )
+
+        if (fragments.isEmpty()) {
+            show("GenerateCode: no effective changes")
+            return
+        }
+
+        val addedAttrs = TextAttributes().apply {
             backgroundColor = JBColor(Color(0xE6FFEC), Color(0x2B4033))
             errorStripeColor = JBColor(Color(0x4CAF50), Color(0x4CAF50))
         }
-        val highlighter = editor.markupModel.addRangeHighlighter(
-            patchStart,
-            patchEnd,
-            HighlighterLayer.SELECTION - 1,
-            attrs,
-            HighlighterTargetArea.EXACT_RANGE
-        )
+        val deletedAttrs = TextAttributes().apply {
+            errorStripeColor = JBColor(Color(0xF44336), Color(0xF44336))
+        }
 
-        editor.caretModel.moveToOffset(patchStart)
+        val baseLine = document.getLineNumber(patchStart)
+        val highlighters = mutableListOf<RangeHighlighter>()
+        var firstChangeOffset: Int? = null
+
+        for (fragment in fragments) {
+            val changeStartLine = baseLine + fragment.startLine2
+            val changeEndLine = baseLine + fragment.endLine2
+
+            if (fragment.startLine2 < fragment.endLine2) {
+                val startLine = changeStartLine.coerceIn(0, (document.lineCount - 1).coerceAtLeast(0))
+                val endLine = (changeEndLine - 1).coerceIn(startLine, (document.lineCount - 1).coerceAtLeast(0))
+                val hlStart = maxOf(patchStart, document.getLineStartOffset(startLine))
+                val hlEnd = minOf(patchEnd, document.getLineEndOffset(endLine))
+                if (hlStart <= hlEnd) {
+                    if (firstChangeOffset == null) firstChangeOffset = hlStart
+                    highlighters += editor.markupModel.addRangeHighlighter(
+                        hlStart,
+                        hlEnd,
+                        HighlighterLayer.SELECTION - 1,
+                        addedAttrs,
+                        HighlighterTargetArea.LINES_IN_RANGE
+                    )
+                }
+            } else {
+                // Pure deletion: mark the line boundary where lines were removed
+                val delLine = changeStartLine.coerceIn(0, (document.lineCount - 1).coerceAtLeast(0))
+                val offset = document.getLineStartOffset(delLine)
+                if (firstChangeOffset == null) firstChangeOffset = offset
+                highlighters += editor.markupModel.addRangeHighlighter(
+                    offset,
+                    offset,
+                    HighlighterLayer.SELECTION - 1,
+                    deletedAttrs,
+                    HighlighterTargetArea.LINES_IN_RANGE
+                )
+            }
+        }
+
+        val focusOffset = firstChangeOffset ?: patchStart
+        editor.caretModel.moveToOffset(focusOffset)
         editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
 
         GenerateCodeState.reviewEditor = editor
         GenerateCodeState.reviewHadSelection = hadSelection
         GenerateCodeState.reviewMarkupModel = editor.markupModel
         GenerateCodeState.reviewMarker = marker
-        GenerateCodeState.reviewHighlighter = highlighter
+        GenerateCodeState.reviewHighlighters.addAll(highlighters)
         GenerateCodeState.reviewOriginalText = originalText
 
-        GenerateCodeState.showReviewBar(editor, patchStart)
+        GenerateCodeState.showReviewBar(editor, focusOffset)
         show("Review the change, then Approve or Reject")
     }
 
