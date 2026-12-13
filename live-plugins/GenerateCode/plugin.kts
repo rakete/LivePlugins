@@ -35,6 +35,7 @@ import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.wm.IdeFocusManager
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.codeStyle.CodeStyleManager
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBTextField
@@ -642,10 +643,20 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         val document = editor.document
         val selection = editor.selectionModel
 
-        // Selection range, or the whole file when nothing is selected
+        // Selection range expanded to full lines, or the whole file when nothing is selected
         val hasSelection = selection.hasSelection()
-        val startOffset = if (hasSelection) selection.selectionStart else 0
-        val endOffset = if (hasSelection) selection.selectionEnd else document.textLength
+        val startOffset = if (hasSelection) {
+            document.getLineStartOffset(document.getLineNumber(selection.selectionStart))
+        } else 0
+        val endOffset = if (hasSelection) {
+            val selEnd = selection.selectionEnd
+            val endLine = document.getLineNumber(selEnd)
+            if (selEnd > selection.selectionStart && selEnd == document.getLineStartOffset(endLine)) {
+                document.getLineEndOffset(endLine - 1)
+            } else {
+                document.getLineEndOffset(endLine)
+            }
+        } else document.textLength
 
         val textField = JBTextField().apply {
             emptyText.text = "Prompt to change selected code. Use ↓↑ for history."
@@ -861,18 +872,17 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             patchMarker = document.createRangeMarker(startOffset, startOffset + newText.length, true)
             val marker = patchMarker!!
 
-            val selection = editor.selectionModel
-            selection.removeSelection()
+            editor.selectionModel.removeSelection()
+
+            // Commit document so CodeStyleManager sees the updated PSI tree
+            PsiDocumentManager.getInstance(project).commitDocument(document)
 
             val baseLine = document.getLineNumber(marker.startOffset)
-            val protectFirstLine = marker.startOffset != document.getLineStartOffset(baseLine)
             val codeStyle = CodeStyleManager.getInstance(project)
 
             for (fragment in preFragments) {
                 if (fragment.startLine2 < fragment.endLine2) {
-                    val firstLine = (baseLine + fragment.startLine2).let {
-                        if (it == baseLine && protectFirstLine) it + 1 else it
-                    }
+                    val firstLine = baseLine + fragment.startLine2
                     val lastLine = (baseLine + fragment.endLine2 - 1).coerceAtMost(document.lineCount - 1)
                     for (line in firstLine..lastLine) {
                         if (line in 0 until document.lineCount) {
