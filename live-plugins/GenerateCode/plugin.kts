@@ -60,6 +60,15 @@ import javax.swing.ScrollPaneConstants
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 import kotlin.math.abs
+import com.intellij.openapi.application.ReadAction   // was: com.intellij.openapi.application.readAction
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileChooser.FileChooserFactory
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.vfs.VfsUtilCore
+import com.intellij.openapi.vfs.VirtualFile
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import javax.swing.JComponent
 
 // ---------------------------------------------------------------------------
 // Settings (application-level; token lives in the IDE Password Safe).
@@ -296,26 +305,32 @@ object GenerateCodeState {
   - If the code block is indented using tabs, also indent the diff lines with tabs. The same applies for spaces.
   - Ensure that after applying your diff, the resulting code is fully functional and error-free."""
 
-    /** Placeholders in the user-message template: {request}, {selection}, {fileText}, {fileName}, {language} */
+    /** Placeholders: {request}, {selection}, {fileText}, {fileName}, {language}, {references} */
     const val DEFAULT_USER_TEMPLATE = """{request}
 
 **Code block to modify** (return only a unified diff for this code block):
 ```{language}
-{selection}
+{selection}    
 
 **Additional code context**
 
 **Current file:** File path: {fileName}
 
+```
 {fileText}
-```"""
+```
+
+{references}"""
+
+
 
     // The user-message template is injected from top-level script code (where
     // pluginPath is available); falls back to the embedded template
     var userTemplate: String = DEFAULT_USER_TEMPLATE
 
     fun buildUserPrompt(
-        request: String, selection: String, fileText: String, fileName: String, language: String
+        request: String, selection: String, fileText: String, fileName: String, language: String,
+        references: String = ""
     ): String {
         val values = mapOf(
             "request" to request,
@@ -323,9 +338,11 @@ object GenerateCodeState {
             "fileText" to fileText,
             "fileName" to fileName,
             "language" to language,
+            "references" to references,
         )
-        // Single pass, so placeholder-like text inside the code itself isn't replaced
-        return Regex("\\{(\\w+)}").replace(userTemplate) { values[it.groupValues[1]] ?: it.value }
+        val filled = Regex("\\{(\\w+)}").replace(userTemplate) { values[it.groupValues[1]] ?: it.value }
+        // Templates without the placeholder still get the attachments appended
+        return if (references.isNotBlank() && !userTemplate.contains("{references}")) "$filled\n\n$references" else filled
     }
 
     /** Chat completions request: system = guidelines, user = filled template. */
@@ -431,6 +448,39 @@ object GenerateCodeState {
     class DeletedBlock(val patchLine: Int, val lines: List<String>)
 
     class DiffResult(val patchedText: String, val deletions: List<DeletedBlock>)
+
+    /** A file attached in the prompt dialog as read-only extra context. */
+    class ReferenceFile(val path: String, val language: String, val text: String)
+
+    private const val MAX_REFERENCE_CHARS_PER_FILE = 60_000
+
+    /** Reads attached files; call from a background thread. Open documents win over disk content. */
+    fun readReferences(files: List<VirtualFile>): List<ReferenceFile> {
+        if (files.isEmpty()) return emptyList()
+        return ReadAction.compute<List<ReferenceFile>, RuntimeException> {
+            files.mapNotNull { file ->
+                runCatching {
+                    val text = FileDocumentManager.getInstance().getDocument(file)?.text
+                        ?: VfsUtilCore.loadText(file)
+                    val clipped = if (text.length > MAX_REFERENCE_CHARS_PER_FILE)
+                        text.take(MAX_REFERENCE_CHARS_PER_FILE) + "\n… truncated (${text.length} chars total)"
+                    else text
+                    ReferenceFile(file.path, file.extension ?: "", clipped)
+                }.getOrNull()
+            }
+        }
+    }
+
+    fun buildReferencesBlock(references: List<ReferenceFile>): String {
+        if (references.isEmpty()) return ""
+        return buildString {
+            append("**Reference files** (context only — do not modify them, do not diff them)\n")
+            for (ref in references) {
+                append("\n**File:** ").append(ref.path).append("\n```").append(ref.language).append("\n")
+                append(ref.text.trimEnd()).append("\n```\n")
+            }
+        }.trimEnd()
+    }
 
     private fun parseUnifiedDiffHunks(rawDiff: String): List<DiffHunk> {
         val lines = rawDiff.replace("\r\n", "\n").lines()
@@ -848,6 +898,94 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             add(reasonContainer, BorderLayout.SOUTH)
         }
 
+        // -- Reference files: read-only context sent with the request ---------------
+        val referenceFiles = mutableListOf<VirtualFile>()
+
+        val attachRow = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.emptyTop(JBUI.scale(4))
+        }
+
+        fun makeReferenceChip(file: VirtualFile): JComponent {
+            val nameLabel = JLabel(file.name).apply {
+                font = UIUtil.getLabelFont().deriveFont(Font.PLAIN)
+                foreground = UIUtil.getLabelForeground()
+                toolTipText = file.path
+                border = JBUI.Borders.emptyRight(JBUI.scale(6))
+            }
+            val closeLabel = JLabel("✕").apply {
+                font = UIUtil.getLabelFont().deriveFont(Font.PLAIN, UIUtil.getLabelFont().size2D - 1f)
+                foreground = UIUtil.getLabelForeground()
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                toolTipText = "Remove reference"
+            }
+            val chip = object : JPanel(BorderLayout(0, 0)) {
+                override fun paintComponent(g: Graphics) {
+                    val g2 = g.create() as Graphics2D
+                    try {
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                        val arc = JBUI.scale(9)
+                        g2.color = JBColor(Color(0xEDEFF2), Color(0x3A3D42))
+                        g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                        g2.color = JBColor.border()
+                        g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    } finally {
+                        g2.dispose()
+                    }
+                }
+            }.apply {
+                isOpaque = false
+                border = JBUI.Borders.empty(2, 8, 2, 6)
+                add(nameLabel, BorderLayout.CENTER)
+                add(closeLabel, BorderLayout.EAST)
+            }
+            closeLabel.addMouseListener(object : MouseAdapter() {
+                override fun mouseClicked(e: MouseEvent) {
+                    referenceFiles.remove(file)
+                    attachRow.remove(chip)
+                    attachRow.revalidate(); attachRow.repaint()
+                    wrapper.revalidate()
+                    IdeFocusManager.getInstance(editor.project).requestFocus(promptArea, true)
+                }
+            })
+            return chip
+        }
+
+        val plusButton = JButton("+").apply {
+            isContentAreaFilled = false
+            isBorderPainted = false
+            isFocusable = false                    // keep keyboard focus in the prompt
+            margin = Insets(0, 0, 0, 0)
+            preferredSize = Dimension(JBUI.scale(20), JBUI.scale(20))
+            foreground = UIUtil.getLabelForeground()
+            font = UIUtil.getLabelFont().deriveFont(Font.PLAIN, UIUtil.getLabelFont().size2D + 3f)
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            toolTipText = "Add files as additional reference"
+            addActionListener {
+                val descriptor = FileChooserDescriptorFactory.createMultipleFilesNoJarsDescriptor()
+                    .withTitle("Add Files as Reference")
+                    .withDescription("The selected files are sent with the request as read-only context")
+                val chosen = FileChooserFactory.getInstance()
+                    .createFileChooser(descriptor, editor.project, wrapper)
+                    .choose(editor.project)
+                var added = false
+                for (file in chosen) {
+                    if (file.isDirectory || file == editor.virtualFile) continue
+                    if (referenceFiles.any { it == file }) continue
+                    referenceFiles += file
+                    attachRow.add(makeReferenceChip(file), attachRow.componentCount - 1) // keep + last
+                    added = true
+                }
+                if (added) {
+                    attachRow.revalidate(); attachRow.repaint()
+                    wrapper.revalidate()
+                }
+                IdeFocusManager.getInstance(editor.project).requestFocus(promptArea, true)
+            }
+        }
+        attachRow.add(plusButton)
+        card.add(attachRow, BorderLayout.SOUTH)
+
         var generating = false
         var promptClosed = false
 
@@ -900,7 +1038,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             }
             GenerateCodeState.saveHistory()
             generateAndApply(
-                editor, startOffset, endOffset, request, hasSelection,
+                editor, startOffset, endOffset, request, hasSelection, referenceFiles.toList(),
                 onReason = { reason ->
                     generating = false
                     if (!promptClosed) showReason(reason)
@@ -1051,6 +1189,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
     private fun generateAndApply(
         editor: EditorEx, startOffset: Int, endOffset: Int, request: String, hadSelection: Boolean,
+        referenceFiles: List<VirtualFile>,
         onReason: (String) -> Unit,
         onSuccess: () -> Unit
     ) {
@@ -1063,7 +1202,11 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         show("Generating code…")
 
         Thread {
-            val prompt = GenerateCodeState.buildUserPrompt(request, originalText, fileText, fileName, language)
+            val references = GenerateCodeState.readReferences(referenceFiles)
+            val prompt = GenerateCodeState.buildUserPrompt(
+                request, originalText, fileText, fileName, language,
+                GenerateCodeState.buildReferencesBlock(references)
+            )
             val rawResponse = GenerateCodeState.fetchCompletion(prompt)
             val reason = rawResponse?.let { GenerateCodeState.extractReason(it, originalText.isBlank()) }
             val result = if (reason == null) {
