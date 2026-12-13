@@ -40,7 +40,8 @@ import com.intellij.openapi.wm.IdeFocusManager
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.codeStyle.CodeStyleManager
 import com.intellij.ui.JBColor
-import com.intellij.ui.components.JBTextField
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.*
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -55,6 +56,9 @@ import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.KeyStroke
+import javax.swing.ScrollPaneConstants
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 import kotlin.math.abs
 
 // ---------------------------------------------------------------------------
@@ -736,10 +740,55 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             }
         } else document.textLength
 
-        val textField = JBTextField().apply {
-            emptyText.text = "Prompt to change selected code. Use ↓↑ for history."
+        // Anchor the prompt above the first line of the selection (or the caret line)
+        val anchorLine = document.getLineNumber(if (hasSelection) startOffset else editor.caretModel.offset)
+        val anchorOffset = document.getLineStartOffset(anchorLine)
+
+        // Align the inlay with the indentation of the first line of the current
+        // selection, or the current line if there is no selection
+        val anchorLineEnd = document.getLineEndOffset(document.getLineNumber(anchorOffset))
+        val anchorIndent =
+            document.getText(TextRange(anchorOffset, anchorLineEnd)).takeWhile { it == ' ' || it == '\t' }
+        val indentedAnchorOffset = anchorOffset + anchorIndent.length
+
+        // Block inlays are always aligned to the left edge of the text area
+        // (see BlockInlay.getPosition), so align the card visually instead.
+        val indentX = editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(anchorOffset).x
+
+        // -- Multi-line prompt input ------------------------------------------------
+        // Grows with content (including pasted multi-line text); Shift+Enter inserts
+        // a newline, plain Enter submits.
+        val totalWidth = JBUI.scale(620)
+        val maxPromptLines = 12
+        val promptAreaWidth = totalWidth - indentX - JBUI.scale(2) * 2 - JBUI.scale(14) * 2
+
+        val promptArea = object : JBTextArea() {
+            // Height from the *visual* line count: long lines soft-wrap (character-
+            // based, so the estimate is exact), capped with a scrollbar beyond the cap
+            override fun getPreferredSize(): Dimension {
+                val rowHeight = getRowHeight().coerceAtLeast(1)
+                val innerWidth = (promptAreaWidth - insets.left - insets.right).coerceAtLeast(10)
+                val fm = getFontMetrics(font)
+                val text = getText()   // javax.swing JTextArea.getText(); 'document' here is the outer editor DocumentEx local
+                val visualLines = text.split('\n').sumOf { line ->
+                    Math.ceil(fm.stringWidth(line) / innerWidth.toDouble()).toInt().coerceAtLeast(1)
+                }
+                return Dimension(promptAreaWidth, visualLines.coerceAtMost(maxPromptLines) * rowHeight + insets.top + insets.bottom)
+            }
+        }.apply {
+            lineWrap = true
+            wrapStyleWord = false   // char wrap: matches the height estimate above
             border = JBUI.Borders.empty()
             isOpaque = false
+            emptyText.text = "Prompt to change selected code. Use ↓↑ for history."
+        }
+
+        val promptScroll = JBScrollPane(promptArea).apply {
+            border = JBUI.Borders.empty()
+            isOpaque = false
+            viewport.isOpaque = false
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         }
 
         // Rounded "card" around the text field, like the JetBrains AI prompt
@@ -761,11 +810,11 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             isOpaque = false
             background = UIUtil.getTextFieldBackground()
             border = JBUI.Borders.empty(10, 14)
-            add(textField, BorderLayout.CENTER)
+            add(promptScroll, BorderLayout.CENTER)
         }
 
         fun submit() {
-            val request = textField.text.trim()
+            val request = promptArea.text.trim()
             GenerateCodeState.closePrompt()
             IdeFocusManager.getInstance(editor.project).requestFocus(editor.contentComponent, true)
             if (request.isNotBlank()) {
@@ -801,13 +850,25 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
                 savedDraft = null
                 draft
             } else history[index]
-            textField.text = text
-            textField.caretPosition = text.length
+            promptArea.text = text
+            promptArea.caretPosition = text.length
         }
+
+//        fun moveCaretVertically(delta: Int): Boolean {
+//            val pos = promptArea.caretPosition
+//            val line = promptArea.getLineOfOffset(pos)
+//            val target = line + delta
+//            if (target < 0 || target >= promptArea.lineCount) return false
+//            val col = pos - promptArea.getLineStartOffset(line)
+//            val targetStart = promptArea.getLineStartOffset(target)
+//            val targetEnd = (promptArea.getLineEndOffset(target) - 1).coerceAtLeast(targetStart)
+//            promptArea.caretPosition = minOf(targetStart + col, targetEnd)
+//            return true
+//        }
 
         fun historyUp() {
             if (historyIndex == 0) return  // oldest entry reached: no wrap
-            if (historyIndex == GenerateCodeState.promptHistory.size) savedDraft = textField.text
+            if (historyIndex == GenerateCodeState.promptHistory.size) savedDraft = promptArea.text
             showHistoryEntry(historyIndex - 1)
         }
 
@@ -818,15 +879,41 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
 
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = historyUp()
-        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0)), textField)
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0)), promptArea)
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = historyDown()
-        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0)), textField)
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0)), promptArea)
 
         // Component-local shortcuts win over editor actions (EditorEnter / EditorEscape)
         object : DumbAwareAction() {
             override fun actionPerformed(e: AnActionEvent) = submit()
-        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), textField)
+        }.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0)), promptArea)
+        // Shift+Enter must insert a newline, never submit. Registered explicitly so
+        // the plain-Enter shortcut above or an IDE keymap action can't swallow it;
+        // replaceSelection handles both caret insert and replacing a selection.
+        object : DumbAwareAction() {
+            override fun actionPerformed(e: AnActionEvent) = promptArea.replaceSelection("\n")
+        }.registerCustomShortcutSet(
+            CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, KeyEvent.SHIFT_DOWN_MASK)),
+            promptArea
+        )
+
+        // DELETE edits the prompt (removes the selection or the next character);
+        // without this the IDE dispatcher routes Delete to the editor's
+        // EditorDelete action instead of the prompt
+        object : DumbAwareAction() {
+            override fun actionPerformed(e: AnActionEvent) {
+                if (promptArea.selectedText != null) {
+                    promptArea.replaceSelection("")          // delete the selection
+                } else runCatching {
+                    promptArea.document.remove(promptArea.caretPosition, 1) // next char; no-op at end
+                }
+            }
+        }.registerCustomShortcutSet(
+            CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0)),
+            promptArea
+        )
+
         val escapeShortcuts = KeymapManager.getInstance().activeKeymap.getShortcuts(IdeActions.ACTION_EDITOR_ESCAPE)
         val escapeSet = if (escapeShortcuts.isEmpty()) {
             CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)) // fallback
@@ -838,16 +925,12 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         }
 
         // Cancel when Escape is pressed while the prompt is focused...
-        cancelAction.registerCustomShortcutSet(escapeSet, textField)
+        cancelAction.registerCustomShortcutSet(escapeSet, promptArea)
         // ...or anywhere in the current editor buffer
         cancelAction.registerCustomShortcutSet(escapeSet, editor.contentComponent)
         // Remember the editor-scoped shortcut so it can be unregistered when the prompt closes
         GenerateCodeState.promptEditor = editor
         GenerateCodeState.promptCancelAction = cancelAction
-
-        // Anchor the prompt above the first line of the selection (or the caret line)
-        val anchorLine = document.getLineNumber(if (hasSelection) startOffset else editor.caretModel.offset)
-        val anchorOffset = document.getLineStartOffset(anchorLine)
 
         val properties = EditorEmbeddedComponentManager.Properties(
             EditorEmbeddedComponentManager.ResizePolicy.none(),
@@ -858,23 +941,21 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             anchorOffset
         )
 
-        // Align the inlay with the indentation of the first line of the current
-        // selection, or the current line if there is no selection
-        val anchorLineEnd = document.getLineEndOffset(document.getLineNumber(anchorOffset))
-        val anchorIndent =
-            document.getText(TextRange(anchorOffset, anchorLineEnd)).takeWhile { it == ' ' || it == '\t' }
-        val indentedAnchorOffset = anchorOffset + anchorIndent.length
-
-        // Block inlays are always aligned to the left edge of the text area
-        // (see BlockInlay.getPosition), so align the card visually instead.
-        val indentX = editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(anchorOffset).x
-
-        val wrapper = JPanel(BorderLayout()).apply {
+        val wrapper = object : JPanel(BorderLayout()) {
+            // Follow the card's preferred height so the inlay grows with the prompt
+            override fun getPreferredSize(): Dimension =
+                Dimension(totalWidth, card.preferredSize.height + JBUI.scale(2) * 2)
+        }.apply {
             isOpaque = false
             border = javax.swing.border.EmptyBorder(JBUI.scale(2), indentX, JBUI.scale(2), JBUI.scale(2))
             add(card, BorderLayout.CENTER)
-            preferredSize = Dimension(JBUI.scale(620), card.preferredSize.height)
         }
+
+        promptArea.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(e: DocumentEvent) = wrapper.revalidate()
+            override fun removeUpdate(e: DocumentEvent) = wrapper.revalidate()
+            override fun changedUpdate(e: DocumentEvent) = wrapper.revalidate()
+        })
 
         val inlay = EditorEmbeddedComponentManager.getInstance()
             .addComponent(editor, wrapper, properties) ?: return
@@ -889,7 +970,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         // from being clipped at the top edge.
         val scrollOffset = if (anchorLine > 0) document.getLineStartOffset(anchorLine - 1) else anchorOffset
         editor.scrollingModel.scrollTo(editor.offsetToLogicalPosition(scrollOffset), ScrollType.MAKE_VISIBLE)
-        IdeFocusManager.getInstance(editor.project).requestFocus(textField, true)
+        IdeFocusManager.getInstance(editor.project).requestFocus(promptArea, true)
     }
 
     private fun generateAndApply(
