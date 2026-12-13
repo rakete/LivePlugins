@@ -826,12 +826,20 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         // (see BlockInlay.getPosition), so align the card visually instead.
         val indentX = editor.offsetToXY(indentedAnchorOffset).x - editor.offsetToXY(anchorOffset).x
 
+        val promptPadX = JBUI.scale(10)
+        val promptPadTop = JBUI.scale(8)
+
+        val plusLeft = promptPadX            // the ONLY knob for the + horizontal position
+        val plusGap = JBUI.scale(4)
+        val plusRowTop = JBUI.scale(2)       // gap between the last text line and the +
+        val plusRowBottom = promptPadTop    // space under the + inside the card
+
         // -- Multi-line prompt input ------------------------------------------------
         // Grows with content (including pasted multi-line text); Shift+Enter inserts
         // a newline, plain Enter submits.
         val totalWidth = JBUI.scale(620)
         val maxPromptLines = 12
-        val promptAreaWidth = totalWidth - indentX - JBUI.scale(2) * 2 - JBUI.scale(14) * 2
+        val promptAreaWidth = totalWidth - indentX - JBUI.scale(2) * 2 - promptPadX * 2
 
         val promptArea = object : JBTextArea() {
             // Height from the *visual* line count: long lines soft-wrap (character-
@@ -855,7 +863,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         }
 
         val promptScroll = JBScrollPane(promptArea).apply {
-            border = JBUI.Borders.empty()
+            border = JBUI.Borders.empty(promptPadTop, promptPadX, 0, promptPadX)   // was: JBUI.Borders.empty()
             isOpaque = false
             viewport.isOpaque = false
             verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
@@ -880,7 +888,7 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         }.apply {
             isOpaque = false
             background = UIUtil.getTextFieldBackground()
-            border = JBUI.Borders.empty(10, 14)
+            border = JBUI.Borders.empty()
             add(promptScroll, BorderLayout.CENTER)
         }
 
@@ -901,9 +909,11 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
         // -- Reference files: read-only context sent with the request ---------------
         val referenceFiles = mutableListOf<VirtualFile>()
 
-        val attachRow = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+        val attachRow = JPanel(FlowLayout(FlowLayout.LEFT, plusGap, 0)).apply {
             isOpaque = false
-            border = JBUI.Borders.emptyTop(JBUI.scale(4))
+            // vgap is 0 on purpose: FlowLayout would add it above AND below the child,
+            // so vertical spacing is done here with explicit top/bottom insets instead
+            border = JBUI.Borders.empty(plusRowTop, plusLeft - plusGap, plusRowBottom, promptPadX)
         }
 
         fun makeReferenceChip(file: VirtualFile): JComponent {
@@ -951,29 +961,62 @@ class GenerateCodeAction : AnAction("Generate Code"), DumbAware {
             return chip
         }
 
-        val plusButton = JButton("+").apply {
+        // Small grey rounded "+" button; the glyph is drawn by hand so it stays
+        // crisp and centred at any scale factor
+        val plusButton = object : JButton() {
+            override fun getPreferredSize() = Dimension(JBUI.scale(18), JBUI.scale(18))
+
+            override fun paintComponent(g: Graphics) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    val arc = JBUI.scale(5)
+                    g2.color = if (model.isRollover) JBColor(Color(0xDFE2E6), Color(0x4A4E55))
+                    else JBColor(Color(0xEDEFF2), Color(0x3C3F45))
+                    g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    g2.color = JBColor.border()
+                    g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+
+                    g2.color = UIUtil.getLabelForeground()
+                    val thick = JBUI.scale(1).coerceAtLeast(1)
+                    val arm = JBUI.scale(8)
+                    val cx = width / 2
+                    val cy = height / 2
+                    g2.fillRect(cx - arm / 2, cy - thick / 2, arm, thick)   // horizontal arm
+                    g2.fillRect(cx - thick / 2, cy - arm / 2, thick, arm)   // vertical arm
+                } finally {
+                    g2.dispose()
+                }
+            }
+        }.apply {
             isContentAreaFilled = false
             isBorderPainted = false
+            isFocusPainted = false
             isFocusable = false                    // keep keyboard focus in the prompt
-            margin = Insets(0, 0, 0, 0)
-            preferredSize = Dimension(JBUI.scale(20), JBUI.scale(20))
-            foreground = UIUtil.getLabelForeground()
-            font = UIUtil.getLabelFont().deriveFont(Font.PLAIN, UIUtil.getLabelFont().size2D + 3f)
+            isOpaque = false
+            isRolloverEnabled = true
             cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
             toolTipText = "Add files as additional reference"
+            addChangeListener { repaint() }        // repaint when the rollover state flips
             addActionListener {
                 val descriptor = FileChooserDescriptorFactory.createMultipleFilesNoJarsDescriptor()
                     .withTitle("Add Files as Reference")
                     .withDescription("The selected files are sent with the request as read-only context")
+                val defaultDir = editor.project?.basePath
+                    ?.let { basePath ->
+                        com.intellij.openapi.vfs.LocalFileSystem.getInstance()
+                            .refreshAndFindFileByPath(basePath)
+                    }
+                    ?: editor.virtualFile?.parent
                 val chosen = FileChooserFactory.getInstance()
                     .createFileChooser(descriptor, editor.project, wrapper)
-                    .choose(editor.project)
+                    .choose(editor.project, defaultDir)
                 var added = false
                 for (file in chosen) {
                     if (file.isDirectory || file == editor.virtualFile) continue
                     if (referenceFiles.any { it == file }) continue
                     referenceFiles += file
-                    attachRow.add(makeReferenceChip(file), attachRow.componentCount - 1) // keep + last
+                    attachRow.add(makeReferenceChip(file))   // stays after the +
                     added = true
                 }
                 if (added) {
