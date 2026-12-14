@@ -72,5 +72,5 @@ class FocusToolOrMainWindowAction : AnAction(), DumbAware {
     }
 }
 
-registerAction(id = "FocusToolOrMainWindow", keyStroke = "F10", action = FocusToolOrMainWindowAction())
-if (!isIdeStartup) show("Enabled FocusToolOrMainWindow")
+//registerAction(id = "FocusToolOrMainWindow", keyStroke = "F10", action = FocusToolOrMainWindowAction())
+//if (!isIdeStartup) show("Enabled FocusToolOrMainWindow")
