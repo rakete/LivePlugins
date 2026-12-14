@@ -79,7 +79,7 @@ object GenCodeSettings {
     private val props get() = PropertiesComponent.getInstance()
 
     const val DEFAULT_BASE_URL = "https://lmg-rotom.jedi.lazor.de/v1"
-    const val DEFAULT_MODEL = "opencode-go/hy4-flash"
+    const val DEFAULT_MODEL = "opencode-go/glm-5.3-flash"
     const val DEFAULT_TEMPERATURE = 0.1
 
     private fun str(key: String, default: String) = props.getValue(P + key, default)
