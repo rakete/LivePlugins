@@ -102,8 +102,8 @@ object GenCodeSettings {
         set(v) = setStr("reasoningEffort", v.takeIf { it in reasoningEfforts } ?: "low", "low")
 
     var maxTokens: Int
-        get() = int("maxTokens", 16384)
-        set(v) = setInt("maxTokens", v, 16384)
+        get() = int("maxTokens", 4096)
+        set(v) = setInt("maxTokens", v, 4096)
 
     var temperature: Double
         get() = str("temperature", DEFAULT_TEMPERATURE.toString()).toDoubleOrNull() ?: DEFAULT_TEMPERATURE
