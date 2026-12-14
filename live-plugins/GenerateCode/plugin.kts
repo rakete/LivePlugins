@@ -292,6 +292,8 @@ object GenerateCodeState {
   - Return ONLY a standard unified diff (`--- a/selection`, `+++ b/selection`, `@@ -l,s +l,s @@`) representing the changes to the selected code block, without any explanation or additional text.
   - Include 3 lines of unchanged context before and after each change, prefixed with a single space ` `.
   - Prefix added lines with `+` and removed lines with `-`.
+  - Context lines (prefixed with ` `) and removed lines (prefixed with `-`) MUST be copied character-for-character from the code block given below — same wording, same variables, same template expressions, same indentation. Treat them as a verbatim quote of the original, never a correction of it.
+  - If you change ANYTHING in a line — even a single variable name, number or expression — that line must NOT appear as context. Emit it as a `-` line (exactly as it is in the code block) immediately followed by the `+` line with your change.
   - Line numbers in `@@ ... @@` are relative to the selected code block (starting at line 1).
   - Do not ask questions or seek clarification from the user.
 
@@ -546,13 +548,39 @@ object GenerateCodeState {
             normalizedOriginal.removeSuffix("\n").split("\n").toMutableList()
         }
 
+        // Lines of the original that themselves start with '+' or '-' are ambiguous
+        // inside a diff: a raw line "-foo" may be a deletion of "foo" or a context
+        // line whose content is "-foo" (when the leading space was dropped).
+        // Remember them up front and use that to classify each raw diff line.
+        val originalLineSet = workLines.toHashSet()
+        val plainOriginalLineSet = workLines
+            .filter { !it.startsWith("+") && !it.startsWith("-") }
+            .toHashSet()
+
+        fun diffLineKind(hl: String): Char {
+            val prefix = hl[0]
+            if (prefix != '+' && prefix != '-') return ' '   // plain context line
+            val content = hl.substring(1)
+            return when (prefix) {
+                '-' -> when {
+                    content in plainOriginalLineSet -> '-'   // deletes a plain original line
+                    hl in originalLineSet -> ' '             // original line itself starts with '-'
+                    else -> '-'
+                }
+                else -> when {
+                    hl in originalLineSet -> ' '             // original line itself starts with '+'
+                    else -> '+'
+                }
+            }
+        }
+
         var searchStart = 0
         var lineOffset = 0
 
         val deletions = mutableListOf<DeletedBlock>()
         for ((idx, hunk) in hunks.withIndex()) {
-            val oldLines = hunk.rawLines.filter { !it.startsWith("+") }.map { it.substring(1) }
-            val newLines = hunk.rawLines.filter { !it.startsWith("-") }.map { it.substring(1) }
+            val oldLines = hunk.rawLines.filter { diffLineKind(it) != '+' }.map { it.substring(1) }
+            val newLines = hunk.rawLines.filter { diffLineKind(it) != '-' }.map { it.substring(1) }
 
             if (oldLines.isEmpty()) {
                 // Pure insertion hunk
@@ -618,14 +646,14 @@ object GenerateCodeState {
             for (hl in hunk.rawLines) {
                 val content = hl.substring(1)
                 when {
-                    hl.startsWith("-") -> pending += workLines.removeAt(cursor)
-                    hl.startsWith("+") -> { flushDeleted(); workLines.add(cursor, content); cursor++ }
+                    diffLineKind(hl) == '-' -> pending += workLines.removeAt(cursor)
+                    diffLineKind(hl) == '+' -> { flushDeleted(); workLines.add(cursor, content); cursor++ }
                     else -> { flushDeleted(); cursor++ }   // context line
                 }
             }
             flushDeleted()
 
-            searchStart = matchPos + hunk.rawLines.count { !it.startsWith("-") }
+            searchStart = matchPos + hunk.rawLines.count { diffLineKind(it) != '-' }
             lineOffset += newLines.size - oldLines.size
         }
 
