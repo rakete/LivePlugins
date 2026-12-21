@@ -132,6 +132,8 @@ class YankIndentAction : AnAction(), DumbAware {
             selectionModel.setSelection(a, b)
 
             performAction(event, "AutoIndentLines")
+            performAction(event, "EmacsStyleIndent")
+
             Timer().schedule(object : TimerTask() {
                 override fun run() {
                     // Make sure removal runs on the UI thread
